@@ -6,6 +6,10 @@ use std::time::Instant;
 const API_URL: &str = "https://integrate.api.nvidia.com/v1/chat/completions";
 const MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 
+/// AI-requested PC actions are disabled for now (eyes/emergency phase).
+/// Do not enable until the hands phase is approved.
+const AI_ACTIONS_ENABLED: bool = false;
+
 #[derive(Serialize)]
 struct NvidiaRequest {
     model: String,
@@ -247,6 +251,19 @@ Never claim you did something you did not do. For delete, send or install, emit 
                 } else {
                     parsed.message.clone()
                 };
+
+                // Point 1: AI actions are disabled. Nothing is executed or queued.
+                if !AI_ACTIONS_ENABLED {
+                    self.pending_actions.clear();
+                    self.pending_confirmation = None;
+                    if !parsed.actions.is_empty() {
+                        self.output_text.push_str(&format!(
+                            "\n[AI actions disabled: {} action(s) ignored]",
+                            parsed.actions.len()
+                        ));
+                    }
+                    return;
+                }
 
                 let mut danger: Vec<AiAction> = Vec::new();
                 for action in parsed.actions {
