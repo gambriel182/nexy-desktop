@@ -1,0 +1,10 @@
+/target
+**/*.rs.bak
+*.pdb
+.env
+.env.local
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

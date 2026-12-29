@@ -1,0 +1,51 @@
+[package]
+name = "nexy-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Nexy - assistente de PC com olhos e mãos (Rust)"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/gamDev/nexy-desktop"
+authors = ["gamDev <gamDev@users.noreply.github.com>"]
+
+[dependencies]
+# =============================================================================
+# GUI: egui (leve, bonita, sem roxo) + eframe para executar como aplicação
+# =============================================================================
+egui = "0.29"
+eframe = "0.29"
+
+# =============================================================================
+# Voz: cpal para captura de áudio do microfone em tempo real (ondas)
+# =============================================================================
+cpal = "0.15"
+
+# =============================================================================
+# Automação do PC: inputbot para simular teclado e rato
+# =============================================================================
+inputbot = "0.5"
+
+# =============================================================================
+# Captura de ecrã: windows crate (API direta do Windows)
+# =============================================================================
+windows = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+# =============================================================================
+# Cliente HTTP para a API da NVIDIA
+# =============================================================================
+reqwest = { version = "0.12", features = ["json"] }
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+
+# =============================================================================
+# Variáveis de ambiente (.env) — chave da API nunca no repositório
+# =============================================================================
+dotenvy = "0.15"
+
+[dev-dependencies]
