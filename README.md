@@ -1,25 +1,25 @@
-# Nexy — App de PC (Rust)
+# Nexy — PC App (Rust)
 
-Assistente com "olhos e mãos" que conversa e age no PC, por escrito ou por voz.
+An assistant with "eyes and hands" that converses and acts on the PC, by text or voice.
 
-## Regras do projeto (INSTRUCOES.md)
+## Project rules (INSTRUCOES.md)
 
-- Não inventar funcionalidades. O que não estiver nas instruções, pergunta antes de fazer.
-- Primeira app a fazer: app de PC em Rust.
-- Segunda app (depois): app de telemóvel em Rust, com olhos e boca.
-- IA: API da NVIDIA (`https://integrate.api.nvidia.com/v1/chat/completions`).
-  - Cérebro e olhos: `nvidia/nemotron-3.5-super-vl-120b-a12b-a12b` (early access).
-  - Alternativa: `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`.
-  - Opcional, decisão de segurança: `nvidia/nemotron-3.5-decision-8b` (`/v1/systemone`).
-- Segurança:
-  - Tecla de emergência pára tudo.
-  - Pede confirmação antes de apagar, enviar ou instalar.
-  - Só vê o ecrã quando lhe pedem algo.
-  - A IA não corre comandos livres.
-  - A chave da API nunca vai para o repositório.
-- Repositório: GitHub, licença GPL-3.0 ou posterior.
+- Do not invent features. What is not here, ask before doing.
+- First app to do: PC app in Rust.
+- Second app (after): mobile app in Rust, with eyes and mouth.
+- AI: NVIDIA API (`https://integrate.api.nvidia.com/v1/chat/completions`).
+  - Brain and eyes: `nvidia/nemotron-3.5-super-vl-120b-a12b` (early access).
+  - Alternative: `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`.
+  - Optional, security decision: `nvidia/nemotron-3.5-decision-8b` (`/v1/systemone`).
+- Security:
+  - Emergency key stops everything.
+  - Ask confirmation before delete, send or install.
+  - Screen only visible when asked.
+  - AI does not run free commands.
+  - API key never goes to the repository.
+- Repository: GitHub, GPL-3.0 or later.
 
-## Como começar
+## How to start
 
 ```sh
 cd nexy-desktop
@@ -27,24 +27,24 @@ cargo build
 cargo run
 ```
 
-> ⚠️ A chave da API da NVIDIA nunca deve ser commitada. Crie um ficheiro `.env` (já no `.gitignore`) com:
+> ⚠️ The NVIDIA API key must never be committed. Create a `.env` file (already in `.gitignore`) with:
 > ```
-> NEXY_API_KEY=sua_chave_aqui
+> NEXY_API_KEY=your_key_here
 > ```
 
-## Decisões de arquitetura (ver ARQUITETURA.md)
+## Architecture decisions (see ARCHITECTURE.md)
 
-- Atalho para abrir caixa de texto: `ctrl + space`
-- Tecla de emergência: `ctrl + alt + space`
-- GUI: egui (leve, bonita, sem roxo)
-- Voz: deteção de "Nexy" + ondas do microfone (cpal)
-- Captura de ecrã: Windows API direta (windows crate)
-- Automação do PC: inputbot
-- Mão visível: animação em tempo real no ecrã
+- Shortcut to open text box: `ctrl + space`
+- Emergency key: `ctrl + alt + space`
+- GUI: egui (light, nice, no purple)
+- Voice: "Nexy" detection + microphone waves (cpal)
+- Screen capture: direct Windows API (windows crate)
+- PC automation: inputbot
+- Visible hand: real-time animation on screen
 
-## Licença
+## License
 
-GPL-3.0-or-later. Consulte o ficheiro `LICENSE`.
+GPL-3.0-or-later. See the `LICENSE` file.
 
-**Autor:** gamDev  
-**Repositório:** https://github.com/gamDev/nexy-desktop
+**Author:** gamDev  
+**Repository:** https://github.com/gambriel182/nexy-desktop
