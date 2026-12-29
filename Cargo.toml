@@ -2,45 +2,35 @@
 name = "nexy-desktop"
 version = "0.1.0"
 edition = "2021"
-description = "Nexy - assistente de PC com olhos e mãos (Rust)"
+description = "Nexy - a Windows PC assistant with eyes and hands (Rust)"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/gamDev/nexy-desktop"
+repository = "https://github.com/gambriel182/nexy-desktop"
 authors = ["gamDev <gamDev@users.noreply.github.com>"]
 
 [dependencies]
-# =============================================================================
-# GUI: egui (leve, bonita, sem roxo) + eframe para executar como aplicação
-# =============================================================================
+# GUI: egui + eframe (floating orb window and the click-through hand overlay)
 egui = "0.29"
 eframe = "0.29"
 
-# =============================================================================
-# Voz: cpal para captura de áudio do microfone em tempo real (ondas)
-# =============================================================================
-cpal = "0.15"
-
-# =============================================================================
-# Captura de ecrã e automação do PC: windows crate (API direta do Windows)
-# =============================================================================
+# Direct Windows API: screen capture, mouse/keyboard input, global hotkeys
 windows = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_SystemServices",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# =============================================================================
-# Cliente HTTP para a API da NVIDIA
-# =============================================================================
+# HTTP client for the NVIDIA API
 reqwest = { version = "0.12", features = ["json", "blocking"] }
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 
-# =============================================================================
-# Variáveis de ambiente (.env) — chave da API nunca no repositório
-# =============================================================================
-dotenvy = "0.15"
+# Screenshot downscale + JPEG encoding, in memory only (captures never touch the disk)
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+base64 = "0.22"
 
-[dev-dependencies]
+# Loads NEXY_API_KEY from .env (gitignored; the key never goes to the repository)
+dotenvy = "0.15"

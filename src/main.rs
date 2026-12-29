@@ -1,770 +1,818 @@
-use eframe::egui;
+//! Nexy - a Windows PC assistant with eyes and hands.
+//!
+//! Floating orb UI (top center of the screen):
+//!   - glass orb: click it (or press Ctrl+Space anywhere) to open/close the text box
+//!   - pill below it: shows the current state and a black stop button
+//!     (same as the Ctrl+Alt+Space global emergency hotkey)
+//!
+//! Flow of a request:
+//!   1. the user types a request and presses Enter
+//!   2. a worker thread hides Nexy, captures the screen, sends it with the
+//!      request to NVIDIA's vision model and restores Nexy
+//!   3. the reply is shown; the proposed PC actions (click / key / type / wait)
+//!      then run automatically, one after another, without asking
+//!   4. for clicks the visible hand glides to the target and clicks on arrival;
+//!      when the reply only points at something (`target`), the hand moves there
+//!      without clicking
+//!   5. Ctrl+Alt+Space (or the stop button) halts everything immediately
+
+// GUI app: no console window is created or attached when Nexy is launched.
+#![windows_subsystem = "windows"]
+
+mod ai;
+mod hand;
+mod win;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke};
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
-use std::time::Instant;
 
-const API_URL: &str = "https://integrate.api.nvidia.com/v1/chat/completions";
-const MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+use ai::AiDone;
+use win::HotkeyEvent;
 
-/// AI-requested PC actions are disabled for now (eyes/emergency phase).
-/// Do not enable until the hands phase is approved.
-const AI_ACTIONS_ENABLED: bool = false;
+// ---------------------------------------------------------------------------
+// Layout (all in egui logical points)
+// ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
-struct NvidiaRequest {
-    model: String,
-    messages: Vec<NvidiaMessage>,
-    temperature: f32,
-    max_tokens: usize,
-    stream: bool,
-}
+const WIN_W: f32 = 440.0;
+const COLLAPSED_H: f32 = 140.0;
+const EXPANDED_H: f32 = 500.0;
+const TOP_Y: f32 = 10.0;
+const ORB_R: f32 = 36.0;
+const ORB_CY: f32 = TOP_Y + ORB_R;
+const PILL_H: f32 = 36.0;
+const PILL_TOP: f32 = ORB_CY + ORB_R + 10.0;
+const CARD_TOP: f32 = PILL_TOP + PILL_H + 10.0;
+const CARD_W: f32 = 400.0;
+const CARD_H: f32 = EXPANDED_H - CARD_TOP - 10.0;
 
-#[derive(Serialize, Deserialize, Clone)]
-struct NvidiaMessage {
-    role: String,
-    content: String,
-}
+// ---------------------------------------------------------------------------
+// Events coming from background threads
+// ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Default)]
-struct NvidiaResponse {
-    choices: Vec<NvidiaChoice>,
-}
-
-#[derive(Deserialize)]
-struct NvidiaChoice {
-    message: NvidiaMessage,
+enum AppEvent {
+    Hotkey(HotkeyEvent),
+    AiResult {
+        generation: u64,
+        result: Result<AiDone, String>,
+    },
+    ActionDone {
+        generation: u64,
+        note: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
-// Structured AI response (the model replies with message + action list)
+// App state
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Debug, Clone)]
-struct AiResponse {
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    actions: Vec<AiAction>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// Waiting for the user.
+    Idle,
+    /// Eyes are capturing/calling the AI.
+    Thinking,
+    /// The proposed actions are running (hand moving in to click, typing, key, wait).
+    Acting,
 }
 
-#[derive(Deserialize, Debug, Clone)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum AiAction {
-    Click { x: i32, y: i32 },
-    Key { key: String },
+/// One PC action proposed by the model, already converted to real screen pixels.
+#[derive(Clone, Debug)]
+enum PcAction {
+    Click { phys_x: i32, phys_y: i32 },
+    Key { name: String, vk: u16 },
     Type { text: String },
     Wait { ms: u64 },
-    Delete { target: String },
-    Send { target: String },
-    Install { package: String },
 }
 
-impl AiAction {
-    fn is_dangerous(&self) -> bool {
-        matches!(
-            self,
-            AiAction::Delete { .. } | AiAction::Send { .. } | AiAction::Install { .. }
-        )
-    }
-
+impl PcAction {
+    /// Full description of an action, used in the activity log.
     fn describe(&self) -> String {
         match self {
-            AiAction::Click { x, y } => format!("Click at ({}, {})", x, y),
-            AiAction::Key { key } => format!("Press key: {}", key),
-            AiAction::Type { text } => format!("Type: {}", text),
-            AiAction::Wait { ms } => format!("Wait {} ms", ms),
-            AiAction::Delete { target } => format!("Delete: {}", target),
-            AiAction::Send { target } => format!("Send: {}", target),
-            AiAction::Install { package } => format!("Install: {}", package),
-        }
-    }
-}
-
-/// Extract a JSON object from the model's raw text (may be wrapped in ```json ... ```).
-fn extract_json(raw: &str) -> String {
-    if let Some(start) = raw.find("```json") {
-        let rest = &raw[start + 7..];
-        if let Some(end) = rest.find("```") {
-            return rest[..end].trim().to_string();
-        }
-    }
-    if let Some(start) = raw.find("```") {
-        let rest = &raw[start + 3..];
-        if let Some(end) = rest.find("```") {
-            let body = rest[..end].trim();
-            if body.starts_with('{') {
-                return body.to_string();
+            PcAction::Click { phys_x, phys_y } => {
+                format!("Click at screen position ({phys_x}, {phys_y})")
             }
+            PcAction::Key { name, .. } => format!("Press the key: {name}"),
+            PcAction::Type { text } => format!(
+                "Type this text ({} characters):\n\"{}\"",
+                text.chars().count(),
+                text
+            ),
+            PcAction::Wait { ms } => format!("Wait {ms} ms"),
         }
     }
-    if let Some(start) = raw.find('{') {
-        if let Some(end) = raw.rfind('}') {
-            if end > start {
-                return raw[start..=end].to_string();
-            }
-        }
-    }
-    raw.trim().to_string()
 }
 
-#[derive(Default, Clone, PartialEq, Debug)]
-enum AppState {
-    #[default]
-    Idle,
-    ListeningVoice,
-    Typing,
-    Thinking,
-    Acting,
-    Confirming,
+enum AfterArrival {
+    Click {
+        phys_x: i32,
+        phys_y: i32,
+        note: String,
+    },
 }
 
-struct ScreenCapture {
-    width: u32,
-    height: u32,
-    captured_at: Instant,
+struct HandAnim {
+    from_tip: Pos2,
+    to_tip: Pos2,
+    /// Current fingertip position, in screen logical points of the main viewport.
+    tip: Pos2,
+    start: Instant,
+    duration: f32,
+    arrived: bool,
+    hold_until: Option<Instant>,
+    after_arrival: Option<AfterArrival>,
+    click_at: Option<Instant>,
 }
 
 struct NexyApp {
-    state: AppState,
+    phase: Phase,
+    expanded: bool,
     input_text: String,
-    voice_test_text: String,
-    click_coords: String,
-    type_text: String,
     output_text: String,
+    input_focused: bool,
+    focus_input: bool,
+
     api_key: Option<String>,
-    http_client: Client,
-    hand_x: f32,
-    hand_y: f32,
-    hand_target_x: f32,
-    hand_target_y: f32,
-    hand_moving: bool,
-    confirmation_prompt: Option<String>,
-    pending_confirmation: Option<AiAction>,
-    pending_actions: Vec<AiAction>,
-    screen_captured: Option<ScreenCapture>,
-    show_voice_panel: bool,
+    client: Client,
+
+    tx: Sender<AppEvent>,
+    rx: Receiver<AppEvent>,
+
+    /// Bumped whenever the current task must be abandoned (new prompt or
+    /// emergency stop). Results from older generations are ignored.
+    generation: u64,
+    /// Stop flag of the current generation; checked by workers and animations.
+    stop: Arc<AtomicBool>,
+
+    action_queue: Vec<PcAction>,
+    hand: Option<HandAnim>,
+    hotkey_warnings: Vec<String>,
+
+    /// Native layered, click-through window that shows the hand.
+    hand_overlay: Option<hand::HandOverlay>,
+    hand_overlay_error: Option<String>,
+
+    applied_layout: Option<bool>,
+    applied_ppp: f32,
+    applied_screen_w: f32,
 }
 
 impl NexyApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let http_client = Client::new();
-        // Load .env (if present) and also accept the variable from the environment.
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // .env is gitignored; NEXY_API_KEY may also come from the environment.
         let _ = dotenvy::dotenv();
         let api_key = std::env::var("NEXY_API_KEY")
             .ok()
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty() && k != "PASTE_YOUR_NVIDIA_API_KEY_HERE");
 
+        let (tx, rx) = channel();
+
+        // Global hotkeys: Ctrl+Space (open/close text box) and
+        // Ctrl+Alt+Space (emergency stop). They work even when Nexy is not focused.
+        let repaint = cc.egui_ctx.clone();
+        let hotkey_tx = tx.clone();
+        win::spawn_hotkey_listener(move |ev| {
+            let _ = hotkey_tx.send(AppEvent::Hotkey(ev));
+            repaint.request_repaint();
+        });
+
+        // Remembers the user's app so keys/text can be sent to it.
+        win::spawn_foreground_tracker();
+
+        // Native layered, click-through window for the visible hand.
+        let (hand_overlay, hand_overlay_error) = match hand::HandOverlay::new() {
+            Ok(overlay) => (Some(overlay), None),
+            Err(message) => (None, Some(message)),
+        };
+
         Self {
-            state: AppState::Idle,
+            phase: Phase::Idle,
+            expanded: false,
             input_text: String::new(),
-            voice_test_text: String::new(),
-            click_coords: String::new(),
-            type_text: String::new(),
             output_text: String::new(),
+            input_focused: false,
+            focus_input: false,
             api_key,
-            http_client,
-            hand_x: 100.0,
-            hand_y: 100.0,
-            hand_target_x: 100.0,
-            hand_target_y: 100.0,
-            hand_moving: false,
-            confirmation_prompt: None,
-            pending_confirmation: None,
-            pending_actions: Vec::new(),
-            screen_captured: None,
-            show_voice_panel: false,
+            client: ai::http_client(),
+            tx,
+            rx,
+            generation: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            action_queue: Vec::new(),
+            hand: None,
+            hotkey_warnings: Vec::new(),
+            hand_overlay,
+            hand_overlay_error,
+            applied_layout: None,
+            applied_ppp: 0.0,
+            applied_screen_w: 0.0,
         }
     }
 
-    /// Send a prompt to the AI (shared by the text box and the voice test panel).
-    fn submit_prompt(&mut self, prompt: String) {
-        let prompt = prompt.trim().to_string();
-        if prompt.is_empty() {
-            return;
-        }
-        self.output_text = "Thinking...".to_string();
-        self.state = AppState::Thinking;
-        self.send_to_nvidia(prompt);
-    }
-
-    /// Emergency stop (Ctrl + Alt + Space or the red button).
-    fn emergency_stop(&mut self) {
-        self.state = AppState::Idle;
-        self.hand_moving = false;
-        self.confirmation_prompt = None;
-        self.output_text = "Emergency: everything stopped.".to_string();
-    }
-
-    fn send_to_nvidia(&mut self, prompt: String) {
-        let api_key = match self.api_key.clone() {
-            Some(k) => k,
-            None => {
-                self.output_text = "Error: NEXY_API_KEY not configured. Create a .env file or set the environment variable.".to_string();
-                self.state = AppState::Idle;
-                return;
-            }
-        };
-
-        let system_prompt = r#"You are Nexy, a PC assistant with eyes and hands. Reply in English.
-You do not run free commands on the PC. You only return a JSON object, with no extra text, in this exact format:
-{"message": "short reply for the user", "actions": [ ... ]}
-Available actions:
-- {"type": "click", "x": 123, "y": 456}
-- {"type": "key", "key": "enter"}  (allowed keys: enter, esc, space, tab)
-- {"type": "type", "text": "some text"}
-- {"type": "wait", "ms": 500}
-- {"type": "delete", "target": "something"}  (requires user confirmation)
-- {"type": "send", "target": "something"}  (requires user confirmation)
-- {"type": "install", "package": "something"}  (requires user confirmation)
-If no action is needed, use "actions": [].
-Never claim you did something you did not do. For delete, send or install, emit the action and the app will ask the user for confirmation."#;
-
-        let request = NvidiaRequest {
-            model: MODEL.to_string(),
-            messages: vec![
-                NvidiaMessage {
-                    role: "system".to_string(),
-                    content: system_prompt.to_string(),
-                },
-                NvidiaMessage {
-                    role: "user".to_string(),
-                    content: prompt,
-                },
-            ],
-            temperature: 0.7,
-            max_tokens: 1024,
-            stream: false,
-        };
-
-        match self.http_client
-            .post(API_URL)
-            .bearer_auth(&api_key)
-            .json(&request)
-            .send()
-        {
-            Ok(resp) => {
-                if resp.status().is_success() {
-                    let parsed: NvidiaResponse = resp.json().unwrap_or_default();
-                    if let Some(choice) = parsed.choices.first() {
-                        let content = choice.message.content.clone();
-                        self.handle_ai_response(&content);
-                    }
+    fn status_label(&self) -> &'static str {
+        match self.phase {
+            Phase::Thinking => "Thinking...",
+            Phase::Acting => "Acting",
+            Phase::Idle => {
+                if self.expanded {
+                    "Listening"
                 } else {
-                    self.output_text = format!("NVIDIA API error: {}", resp.status());
+                    "Ready"
                 }
             }
-            Err(e) => {
-                self.output_text = format!("Error contacting NVIDIA API: {}", e);
-            }
-        }
-
-        if self.state != AppState::Confirming && self.state != AppState::Acting {
-            self.state = AppState::Idle;
         }
     }
 
-    /// Parse the AI reply as JSON (message + actions) and execute the safe actions.
-    fn handle_ai_response(&mut self, raw: &str) {
-        let json = extract_json(raw);
-        match serde_json::from_str::<AiResponse>(&json) {
-            Ok(parsed) => {
-                self.output_text = if parsed.message.trim().is_empty() {
-                    "(no message)".to_string()
+    fn status_dot_color(&self) -> Color32 {
+        match self.phase {
+            Phase::Thinking => palette::AMBER,
+            Phase::Acting => palette::TEAL,
+            Phase::Idle => {
+                if self.expanded {
+                    palette::ACCENT
                 } else {
-                    parsed.message.clone()
-                };
+                    palette::GREEN
+                }
+            }
+        }
+    }
 
-                // Point 1: AI actions are disabled. Nothing is executed or queued.
-                if !AI_ACTIONS_ENABLED {
-                    self.pending_actions.clear();
-                    self.pending_confirmation = None;
-                    if !parsed.actions.is_empty() {
-                        self.output_text.push_str(&format!(
-                            "\n[AI actions disabled: {} action(s) ignored]",
-                            parsed.actions.len()
-                        ));
+    // ----- Events ---------------------------------------------------------
+
+    fn handle_event(&mut self, ctx: &egui::Context, event: AppEvent) {
+        match event {
+            AppEvent::Hotkey(HotkeyEvent::ToggleInput) => self.toggle_input(ctx),
+            AppEvent::Hotkey(HotkeyEvent::EmergencyStop) => self.emergency_stop(ctx),
+            AppEvent::Hotkey(HotkeyEvent::RegistrationFailed(message)) => {
+                if !self.hotkey_warnings.contains(&message) {
+                    self.hotkey_warnings.push(message);
+                }
+            }
+            AppEvent::AiResult { generation, result } => {
+                if generation != self.generation || self.phase != Phase::Thinking {
+                    return; // stale result (cancelled by stop or by a newer prompt)
+                }
+                match result {
+                    Ok(done) => self.on_ai_done(ctx, done),
+                    Err(message) => {
+                        self.phase = Phase::Idle;
+                        self.output_text = message;
                     }
+                }
+            }
+            AppEvent::ActionDone { generation, note } => {
+                if generation != self.generation || self.phase != Phase::Acting {
                     return;
                 }
-
-                let mut danger: Vec<AiAction> = Vec::new();
-                for action in parsed.actions {
-                    if action.is_dangerous() {
-                        danger.push(action);
-                    } else {
-                        self.execute_action(&action);
-                    }
-                }
-
-                if !danger.is_empty() {
-                    self.pending_actions = danger;
-                    self.ask_next_pending();
-                }
-            }
-            Err(_) => {
-                // Model did not return JSON: keep the plain text reply.
-                self.output_text = raw.to_string();
+                self.output_text.push_str(&format!("\n{note}"));
+                self.run_next_action(ctx);
             }
         }
     }
 
-    /// Execute one non-dangerous action on the PC.
-    fn execute_action(&mut self, action: &AiAction) {
-        match action {
-            AiAction::Click { x, y } => {
-                unsafe {
-                    click_mouse(*x, *y);
-                }
-                self.output_text.push_str(&format!("\n{} (done)", action.describe()));
-                self.move_hand_towards(*x as f32, *y as f32);
-            }
-            AiAction::Key { key } => {
-                let name = key.to_lowercase();
-                unsafe {
-                    match name.as_str() {
-                        "enter" => press_key(0x0D),
-                        "esc" | "escape" => press_key(0x1B),
-                        "space" => press_key(0x20),
-                        "tab" => press_key(0x09),
-                        _ => {
-                            self.output_text.push_str(&format!("\nUnknown key: {}", key));
-                            return;
-                        }
-                    }
-                }
-                self.output_text.push_str(&format!("\n{} (done)", action.describe()));
-            }
-            AiAction::Type { text } => {
-                unsafe {
-                    type_string(text);
-                }
-                self.output_text.push_str(&format!("\n{} (done)", action.describe()));
-            }
-            AiAction::Wait { ms } => {
-                std::thread::sleep(std::time::Duration::from_millis((*ms).min(5000)));
-                self.output_text.push_str(&format!("\n{} (done)", action.describe()));
-            }
-            AiAction::Delete { .. } | AiAction::Send { .. } | AiAction::Install { .. } => {
-                // Dangerous actions are queued for confirmation, not executed here.
-                self.pending_actions.push(action.clone());
-            }
+    // ----- User intents ---------------------------------------------------
+
+    /// Ctrl+Space or a click on the orb / pill label.
+    fn toggle_input(&mut self, ctx: &egui::Context) {
+        self.expanded = !self.expanded;
+        if self.expanded {
+            self.focus_input = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        ctx.request_repaint();
     }
 
-    /// Show the confirmation modal for the next dangerous action in the queue.
-    fn ask_next_pending(&mut self) {
-        if let Some(action) = self.pending_actions.first().cloned() {
-            self.confirmation_prompt = Some(format!("{}?", action.describe()));
-            self.pending_confirmation = Some(action);
-            self.state = AppState::Confirming;
+    /// Emergency stop: halts everything right now.
+    fn emergency_stop(&mut self, ctx: &egui::Context) {
+        // Invalidate every in-flight task and tell the workers to stop.
+        self.stop.store(true, Ordering::Relaxed);
+        self.generation = self.generation.wrapping_add(1);
+
+        self.phase = Phase::Idle;
+        self.action_queue.clear();
+        self.hand = None; // cancels a click that has not happened yet
+        if let Some(overlay) = self.hand_overlay.as_mut() {
+            overlay.hide(); // hide the overlay window right now
+        }
+        self.expanded = false;
+        self.focus_input = false;
+        self.output_text = "Emergency stop: everything halted.".to_string();
+        ctx.request_repaint();
+    }
+
+    /// Sends the typed request to the eyes worker.
+    fn submit_prompt(&mut self, ctx: &egui::Context, prompt: String) {
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() || self.phase == Phase::Thinking {
+            return;
+        }
+        let Some(api_key) = self.api_key.clone() else {
+            self.output_text = "NEXY_API_KEY is not configured. Put your NVIDIA API key in nexy-desktop/.env (NEXY_API_KEY=...) and restart Nexy.".to_string();
+            self.expanded = true;
+            return;
+        };
+
+        // Abandon anything the previous generation was doing.
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let stop = self.stop.clone();
+
+        self.action_queue.clear();
+        self.hand = None;
+        if let Some(overlay) = self.hand_overlay.as_mut() {
+            // Make sure the hand window is gone before the screen is captured.
+            overlay.hide();
+        }
+        self.phase = Phase::Thinking;
+        self.expanded = true;
+        self.output_text = "Looking at your screen...".to_string();
+
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        let client = self.client.clone();
+        std::thread::spawn(move || {
+            let result = ai::run_vision_task(&client, &api_key, &prompt, &stop);
+            let _ = tx.send(AppEvent::AiResult { generation, result });
+            repaint.request_repaint();
+        });
+    }
+
+    // ----- AI result ------------------------------------------------------
+
+    fn on_ai_done(&mut self, ctx: &egui::Context, done: AiDone) {
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let AiDone { reply, screen } = done;
+
+        self.phase = Phase::Idle;
+        self.output_text = reply.message.clone();
+
+        // Convert the proposed actions from screenshot pixels to real screen pixels.
+        let mut actions = Vec::new();
+        let mut ignored_keys = Vec::new();
+        for raw in reply.actions {
+            match raw {
+                ai::RawAction::Click { x, y } => {
+                    let (px, py) = screen.to_physical(x, y);
+                    actions.push(PcAction::Click {
+                        phys_x: px,
+                        phys_y: py,
+                    });
+                }
+                ai::RawAction::Key { key } => match win::key_to_vk(&key) {
+                    Some(vk) => actions.push(PcAction::Key {
+                        name: win::key_display_name(&key),
+                        vk,
+                    }),
+                    None => ignored_keys.push(key),
+                },
+                ai::RawAction::Type { text } => {
+                    if !text.is_empty() {
+                        actions.push(PcAction::Type { text });
+                    }
+                }
+                ai::RawAction::Wait { ms } => actions.push(PcAction::Wait { ms }),
+            }
+        }
+        if !ignored_keys.is_empty() {
+            self.output_text.push_str(&format!(
+                "\n[Ignored unsupported key(s) proposed by the model: {}]",
+                ignored_keys.join(", ")
+            ));
+        }
+
+        self.action_queue = actions;
+        if !self.action_queue.is_empty() {
+            // Run the proposed actions right away, one after another. Clicks
+            // glide the hand there themselves, so `target` is not needed.
+            self.run_next_action(ctx);
         } else {
-            self.pending_confirmation = None;
-            self.confirmation_prompt = None;
-            self.state = AppState::Idle;
-        }
-    }
-
-    fn capture_screen(&mut self) {
-        match unsafe { capture_screen_windows() } {
-            Some(sc) => {
-                self.screen_captured = Some(sc);
-                self.output_text = "Screen captured successfully.".to_string();
-            }
-            None => {
-                self.output_text = "Failed to capture screen.".to_string();
-            }
-        }
-        self.state = AppState::Idle;
-    }
-
-    fn move_hand_towards(&mut self, target_x: f32, target_y: f32) {
-        self.hand_target_x = target_x;
-        self.hand_target_y = target_y;
-        self.hand_moving = true;
-        self.state = AppState::Acting;
-    }
-
-    fn update_hand(&mut self) {
-        if self.hand_moving {
-            let dx = self.hand_target_x - self.hand_x;
-            let dy = self.hand_target_y - self.hand_y;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < 2.0 {
-                self.hand_x = self.hand_target_x;
-                self.hand_y = self.hand_target_y;
-                self.hand_moving = false;
-                if self.state == AppState::Acting {
-                    self.state = AppState::Idle;
+            // Point only: the hand glides to the place the model pointed at, no click.
+            self.phase = Phase::Idle;
+            if let Some(target) = &reply.target {
+                let (px, py) = screen.to_physical(target.x, target.y);
+                let logical = Pos2::new(px as f32 / ppp, py as f32 / ppp);
+                self.start_hand_move(logical, None);
+                if let Some(label) = &target.label {
+                    self.output_text
+                        .push_str(&format!("\n[Pointing at: {label}]"));
                 }
-            } else {
-                let step: f32 = 5.0;
-                self.hand_x += dx.signum() * step.min(dist);
-                self.hand_y += dy.signum() * step.min(dist);
             }
         }
     }
 
-    fn perform_pc_action(&mut self, action_type: &str, detail: &str) {
-        match action_type {
-            "click" => {
-                if let Some((x, y)) = detail.split_once(',') {
-                    if let (Ok(x), Ok(y)) = (x.trim().parse::<i32>(), y.trim().parse::<i32>()) {
-                        unsafe {
-                            click_mouse(x, y);
+    /// Starts the next action in the queue, or goes back to idle when empty.
+    fn run_next_action(&mut self, ctx: &egui::Context) {
+        if self.action_queue.is_empty() {
+            self.phase = Phase::Idle;
+            return;
+        }
+        let action = self.action_queue.remove(0);
+        self.phase = Phase::Acting;
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let generation = self.generation;
+        let stop = self.stop.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+
+        self.output_text.push_str(&format!("\n{}", action.describe()));
+
+        match action {
+            PcAction::Click { phys_x, phys_y } => {
+                // Glide the visible hand to the target and click when it arrives.
+                let logical = Pos2::new(phys_x as f32 / ppp, phys_y as f32 / ppp);
+                self.start_hand_move(
+                    logical,
+                    Some(AfterArrival::Click {
+                        phys_x,
+                        phys_y,
+                        note: format!("Clicked at screen position ({phys_x}, {phys_y})."),
+                    }),
+                );
+            }
+            PcAction::Key { name, vk } => {
+                std::thread::spawn(move || {
+                    // Focus goes back to the user's app first: keys sent while
+                    // Nexy's own box is focused would go nowhere.
+                    let note = if win::focus_previous_app(&stop) {
+                        if stop.load(Ordering::Relaxed) {
+                            "Stopped.".to_string()
+                        } else {
+                            win::press_vkey(vk);
+                            format!("Pressed the key: {name}.")
                         }
-                        self.output_text = format!("Clicked at ({}, {})", x, y);
-                        self.move_hand_towards(x as f32, y as f32);
+                    } else if stop.load(Ordering::Relaxed) {
+                        "Stopped.".to_string()
                     } else {
-                        self.output_text = format!("Invalid coordinates: {}", detail);
-                    }
-                } else {
-                    self.output_text = format!("Click needs coordinates 'x,y': {}", detail);
-                }
+                        format!("Could not focus the previous app, so the key {name} was NOT pressed.")
+                    };
+                    let _ = tx.send(AppEvent::ActionDone { generation, note });
+                    repaint.request_repaint();
+                });
             }
-            "key" => {
-                unsafe {
-                    match detail {
-                        "enter" => press_key(0x0D),
-                        "esc" => press_key(0x1B),
-                        "space" => press_key(0x20),
-                        "tab" => press_key(0x09),
-                        _ => {
-                            self.output_text = format!("Unknown key: {}", detail);
-                            return;
+            PcAction::Type { text } => {
+                let count = text.chars().count();
+                std::thread::spawn(move || {
+                    let note = if win::focus_previous_app(&stop) {
+                        win::type_text(&text, &stop);
+                        if stop.load(Ordering::Relaxed) {
+                            "Typing stopped.".to_string()
+                        } else {
+                            format!("Typing finished ({count} characters).")
                         }
-                    }
-                }
-                self.output_text = format!("Pressed key: {}", detail);
+                    } else if stop.load(Ordering::Relaxed) {
+                        "Stopped.".to_string()
+                    } else {
+                        "Could not focus the previous app, so nothing was typed.".to_string()
+                    };
+                    let _ = tx.send(AppEvent::ActionDone { generation, note });
+                    repaint.request_repaint();
+                });
             }
-            "type" => {
-                unsafe {
-                    type_string(detail);
-                }
-                self.output_text = format!("Typed: {}", detail);
-            }
-            _ => {
-                self.output_text = format!("Unknown action type: {}", action_type);
-            }
-        }
-        self.state = AppState::Idle;
-    }
-
-    fn request_confirmation(&mut self, prompt: String) {
-        // Manual confirmation button (from the UI, not from the AI).
-        self.confirmation_prompt = Some(prompt);
-        self.pending_confirmation = None;
-        self.state = AppState::Confirming;
-    }
-
-    fn confirm_action(&mut self, accepted: bool) {
-        if let Some(prompt) = self.confirmation_prompt.take() {
-            if let Some(action) = self.pending_confirmation.take() {
-                // Consume the head of the queue.
-                if !self.pending_actions.is_empty() {
-                    self.pending_actions.remove(0);
-                }
-                if accepted {
-                    self.output_text = format!("Confirmed: {}", action.describe());
-                    if let AiAction::Click { x, y } = action {
-                        unsafe {
-                            click_mouse(x, y);
+            PcAction::Wait { ms } => {
+                std::thread::spawn(move || {
+                    let mut waited = 0u64;
+                    while waited < ms {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
                         }
+                        let step = 20.min(ms - waited);
+                        std::thread::sleep(Duration::from_millis(step));
+                        waited += step;
                     }
-                } else {
-                    self.output_text = format!("Cancelled: {}", action.describe());
-                }
-                // Continue with the next dangerous action, if any.
-                self.ask_next_pending();
-            } else {
-                // Manual confirmation flow.
-                if accepted {
-                    self.output_text = format!("Confirmed: {}", prompt);
-                    self.state = AppState::Acting;
-                    self.move_hand_towards(400.0, 300.0);
-                } else {
-                    self.output_text = format!("Cancelled: {}", prompt);
-                    self.state = AppState::Idle;
-                }
+                    let note = if stop.load(Ordering::Relaxed) {
+                        "Wait interrupted.".to_string()
+                    } else {
+                        format!("Waited {ms} ms.")
+                    };
+                    let _ = tx.send(AppEvent::ActionDone { generation, note });
+                    repaint.request_repaint();
+                });
             }
         }
     }
-}
 
-unsafe fn click_mouse(x: i32, y: i32) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    // ----- Visible hand ---------------------------------------------------
 
-    let _ = SetCursorPos(x, y);
+    fn start_hand_move(&mut self, to: Pos2, after: Option<AfterArrival>) {
+        // If the hand is already on screen, glide from where it is; otherwise
+        // bring it in from a little above the target.
+        let from = self
+            .hand
+            .as_ref()
+            .map(|h| h.tip)
+            .unwrap_or_else(|| Pos2::new(to.x, (to.y - 110.0).max(30.0)));
+        let dist = from.distance(to);
+        let duration = if dist < 2.0 {
+            0.15
+        } else {
+            (0.35 + dist / 1700.0).clamp(0.35, 0.95)
+        };
+        self.hand = Some(HandAnim {
+            from_tip: from,
+            to_tip: to,
+            tip: from,
+            start: Instant::now(),
+            duration,
+            arrived: false,
+            hold_until: None,
+            after_arrival: after,
+            click_at: None,
+        });
+    }
 
-    let inputs = [
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_LEFTDOWN,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_LEFTUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-    ];
-    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-}
+    /// Advances the hand animation. When a click is waiting for the hand to
+    /// arrive, the click happens here (once) and the next action starts.
+    fn update_hand(&mut self, ctx: &egui::Context) {
+        let mut click_note: Option<String> = None;
+        let mut hide = false;
 
-unsafe fn press_key(vkey: u16) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY,
-    };
+        if let Some(hand) = self.hand.as_mut() {
+            let now = Instant::now();
+            let t = (now.saturating_duration_since(hand.start).as_secs_f32()
+                / hand.duration.max(0.01))
+            .clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            hand.tip = hand.from_tip + (hand.to_tip - hand.from_tip) * eased;
 
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vkey),
-                    wScan: 0,
-                    dwFlags: KEYBD_EVENT_FLAGS(0),
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vkey),
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        },
-    ];
-    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-}
+            if !hand.arrived && t >= 1.0 {
+                hand.arrived = true;
+                hand.tip = hand.to_tip;
+                match hand.after_arrival.take() {
+                    Some(AfterArrival::Click {
+                        phys_x,
+                        phys_y,
+                        note,
+                    }) => {
+                        win::click_at(phys_x, phys_y);
+                        click_note = Some(note);
+                        hand.click_at = Some(Instant::now());
+                        hand.hold_until = Some(now + Duration::from_millis(1300));
+                    }
+                    None => {
+                        hand.hold_until = Some(now + Duration::from_millis(1800));
+                    }
+                }
+            }
 
-unsafe fn type_string(text: &str) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY,
-    };
-
-    for ch in text.chars() {
-        let vkey = char_to_vkey(ch);
-        if vkey == 0 {
-            continue;
+            if hand.after_arrival.is_none() {
+                if let Some(until) = hand.hold_until {
+                    if now >= until {
+                        hide = true;
+                    }
+                }
+            }
         }
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vkey),
-                        wScan: 0,
-                        dwFlags: KEYBD_EVENT_FLAGS(0),
-                        time: 0,
-                        dwExtraInfo: 0,
+
+        if let Some(note) = click_note {
+            self.output_text.push_str(&format!("\n{note}"));
+            self.run_next_action(ctx);
+        }
+        if hide {
+            self.hand = None;
+        }
+    }
+
+    // ----- Expanded panel -------------------------------------------------
+
+    fn panel_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        card_rect: Rect,
+        submit_now: &mut bool,
+    ) {
+        egui::Frame::none()
+            .fill(Color32::from_rgba_unmultiplied(252, 253, 255, 242))
+            .rounding(egui::Rounding::same(20.0))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 255),
+            ))
+            .shadow(egui::Shadow {
+                offset: egui::vec2(0.0, 10.0),
+                blur: 28.0,
+                spread: 0.0,
+                color: Color32::from_black_alpha(40),
+            })
+            .inner_margin(egui::Margin::same(14.0))
+            .show(ui, |ui| {
+                let inner_w = card_rect.width() - 28.0;
+                let inner_h = card_rect.height() - 28.0;
+                ui.set_min_size(egui::vec2(inner_w, inner_h));
+                ui.set_max_size(egui::vec2(inner_w, inner_h));
+
+                // ----- Text box + Send -----
+                let field_stroke = Stroke::new(
+                    1.0_f32,
+                    if self.input_focused {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
                     },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vkey),
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    }
-}
+                );
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(240, 244, 249, 235))
+                    .stroke(field_stroke)
+                    .rounding(egui::Rounding::same(14.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let send_w = 58.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.input_text)
+                                    .id(egui::Id::new("nexy_input"))
+                                    .hint_text(
+                                        RichText::new("Ask Nexy anything...")
+                                            .color(palette::MUTED),
+                                    )
+                                    .desired_width(
+                                        (ui.available_width() - send_w - 4.0).max(80.0),
+                                    )
+                                    .frame(false)
+                                    .margin(egui::Margin::symmetric(4.0, 7.0)),
+                            );
+                            self.input_focused = resp.has_focus();
+                            if self.focus_input {
+                                resp.request_focus();
+                                self.input_focused = true;
+                                self.focus_input = false;
+                            }
+                            let enter = resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let can_send = !self.input_text.trim().is_empty()
+                                && self.phase != Phase::Thinking;
+                            if accent_button(ui, "Send", can_send).clicked()
+                                || (enter && can_send)
+                            {
+                                *submit_now = true;
+                            }
+                        });
+                    });
 
-fn char_to_vkey(ch: char) -> u16 {
-    match ch {
-        'a'..='z' => ch as u16 - 32,
-        'A'..='Z' => ch as u16,
-        '0'..='9' => ch as u16,
-        ' ' => 0x20,
-        '\n' => 0x0D,
-        '\t' => 0x09,
-        '.' => 0xBE,
-        ',' => 0xBC,
-        _ => 0,
-    }
-}
+                ui.add_space(8.0);
 
-unsafe fn capture_screen_windows() -> Option<ScreenCapture> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDeviceCaps, ReleaseDC, SelectObject, SRCCOPY, HORZRES, VERTRES,
-    };
+                // ----- Response bubble (fills the remaining height) -----
+                let reserved_for_hint = 22.0;
+                let bubble_outer_h = (ui.available_height() - reserved_for_hint).max(52.0);
+                let bubble_inner_h = (bubble_outer_h - 20.0).max(30.0);
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(243, 247, 252, 235))
+                    .stroke(Stroke::new(1.0_f32, palette::BORDER_SOFT))
+                    .rounding(egui::Rounding::same(14.0))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.set_min_height(bubble_inner_h);
+                        egui::ScrollArea::vertical()
+                            .id_salt("nexy_response_scroll")
+                            .max_height(bubble_inner_h)
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if self.output_text.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new("Nexy's reply will appear here.")
+                                            .size(13.0)
+                                            .italics()
+                                            .color(palette::MUTED),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&self.output_text)
+                                                .size(13.5)
+                                                .color(palette::TEXT),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    });
 
-    let hdc_screen = GetDC(HWND::default());
-    if hdc_screen.is_invalid() {
-        return None;
-    }
+                ui.add_space(4.0);
 
-    let width = GetDeviceCaps(hdc_screen, HORZRES);
-    let height = GetDeviceCaps(hdc_screen, VERTRES);
-
-    if width <= 0 || height <= 0 {
-        ReleaseDC(HWND::default(), hdc_screen);
-        return None;
-    }
-
-    let hdc_mem = CreateCompatibleDC(hdc_screen);
-    let hbitmap = CreateCompatibleBitmap(hdc_screen, width, height);
-
-    if hbitmap.is_invalid() {
-        DeleteDC(hdc_mem);
-        ReleaseDC(HWND::default(), hdc_screen);
-        return None;
-    }
-
-    let _old = SelectObject(hdc_mem, hbitmap);
-    let success = BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, SRCCOPY);
-
-    SelectObject(hdc_mem, _old);
-    DeleteObject(hbitmap);
-    DeleteDC(hdc_mem);
-    ReleaseDC(HWND::default(), hdc_screen);
-
-    if success.is_ok() {
-        Some(ScreenCapture {
-            width: width as u32,
-            height: height as u32,
-            captured_at: Instant::now(),
-        })
-    } else {
-        None
+                // ----- Footer: shortcut hint, or a hotkey warning if one failed -----
+                if let Some(warning) = self.hotkey_warnings.first() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(warning).size(10.0).color(palette::RED),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Ctrl+Space open / close  ·  Ctrl+Alt+Space emergency stop",
+                        )
+                        .size(10.5)
+                        .color(palette::MUTED),
+                    );
+                }
+            });
     }
 }
 
 // ---------------------------------------------------------------------------
-// Light "floating" theme (no purple)
+// Theme
 // ---------------------------------------------------------------------------
 
 mod palette {
     use eframe::egui::Color32;
 
-    pub const CARD: Color32 = Color32::from_rgb(250, 252, 255);
-    pub const BORDER: Color32 = Color32::from_rgb(214, 224, 236);
-    pub const BORDER_SOFT: Color32 = Color32::from_rgb(228, 235, 243);
+    pub const INK: Color32 = Color32::from_rgb(20, 29, 43);
     pub const TEXT: Color32 = Color32::from_rgb(26, 36, 48);
     pub const MUTED: Color32 = Color32::from_rgb(108, 122, 140);
     pub const ACCENT: Color32 = Color32::from_rgb(43, 125, 233);
     pub const ACCENT_DARK: Color32 = Color32::from_rgb(28, 95, 190);
-    pub const ACCENT_SOFT: Color32 = Color32::from_rgb(226, 238, 255);
     pub const SOFT: Color32 = Color32::from_rgb(240, 244, 249);
     pub const SOFT_HOVER: Color32 = Color32::from_rgb(232, 238, 246);
-    pub const SOFT_ACTIVE: Color32 = Color32::from_rgb(220, 229, 240);
-    pub const PANEL: Color32 = Color32::from_rgb(244, 248, 253);
+    pub const BORDER: Color32 = Color32::from_rgb(214, 224, 236);
+    pub const BORDER_SOFT: Color32 = Color32::from_rgb(228, 235, 243);
     pub const GREEN: Color32 = Color32::from_rgb(34, 150, 100);
     pub const AMBER: Color32 = Color32::from_rgb(196, 126, 22);
     pub const TEAL: Color32 = Color32::from_rgb(18, 140, 150);
-    pub const ORANGE: Color32 = Color32::from_rgb(214, 92, 44);
     pub const RED: Color32 = Color32::from_rgb(196, 56, 56);
-    pub const DANGER_BG: Color32 = Color32::from_rgb(255, 240, 240);
-    pub const DANGER_HOVER: Color32 = Color32::from_rgb(255, 226, 226);
-    pub const DANGER_BORDER: Color32 = Color32::from_rgb(244, 196, 196);
-    pub const SKIN: Color32 = Color32::from_rgb(255, 207, 168);
-    pub const SKIN_LINE: Color32 = Color32::from_rgb(212, 146, 102);
 }
 
-fn pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    let (base, hover, text_color, stroke_color) = if active {
-        (
-            palette::ACCENT_SOFT,
-            egui::Color32::from_rgb(214, 231, 255),
-            palette::ACCENT_DARK,
-            palette::ACCENT,
-        )
-    } else {
-        (palette::SOFT, palette::SOFT_HOVER, palette::TEXT, palette::BORDER)
-    };
-    ui.scope(|ui| {
-        let w = &mut ui.style_mut().visuals.widgets;
-        let stroke = egui::Stroke::new(1.0_f32, stroke_color);
-        w.inactive.bg_fill = base;
-        w.inactive.weak_bg_fill = base;
-        w.inactive.bg_stroke = stroke;
-        w.hovered.bg_fill = hover;
-        w.hovered.weak_bg_fill = hover;
-        w.hovered.bg_stroke = stroke;
-        w.active.bg_fill = hover;
-        w.active.weak_bg_fill = hover;
-        w.active.bg_stroke = stroke;
-        ui.add(
-            egui::Button::new(egui::RichText::new(label).size(12.5).color(text_color))
-                .rounding(egui::Rounding::same(12.0))
-                .min_size(egui::vec2(0.0, 30.0)),
-        )
-    })
-    .inner
-    .clicked()
+fn apply_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::light();
+    style.visuals.override_text_color = Some(palette::TEXT);
+    style.visuals.panel_fill = Color32::TRANSPARENT;
+    style.visuals.window_fill = Color32::from_rgb(252, 253, 255);
+    style.visuals.window_stroke = Stroke::new(1.0_f32, palette::BORDER);
+    style.visuals.window_rounding = egui::Rounding::same(18.0);
+    style.visuals.menu_rounding = egui::Rounding::same(12.0);
+    style.visuals.extreme_bg_color = Color32::from_rgb(240, 244, 249);
+    style.visuals.faint_bg_color = Color32::from_rgb(244, 248, 252);
+    style.visuals.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0_f32, palette::BORDER_SOFT);
+    style.visuals.widgets.inactive.bg_fill = palette::SOFT;
+    style.visuals.widgets.inactive.weak_bg_fill = palette::SOFT;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette::BORDER);
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette::TEXT);
+    style.visuals.widgets.hovered.bg_fill = palette::SOFT_HOVER;
+    style.visuals.widgets.hovered.weak_bg_fill = palette::SOFT_HOVER;
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette::BORDER);
+    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette::TEXT);
+    style.visuals.widgets.active.bg_fill = palette::SOFT_HOVER;
+    style.visuals.widgets.active.weak_bg_fill = palette::SOFT_HOVER;
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette::ACCENT);
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette::TEXT);
+    style.visuals.widgets.open.bg_fill = palette::SOFT;
+    style.visuals.widgets.open.weak_bg_fill = palette::SOFT;
+    style.visuals.selection.bg_fill = Color32::from_rgb(205, 226, 252);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, palette::ACCENT_DARK);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.interact_size.y = 28.0;
+    ctx.set_style(style);
 }
+
+// ---------------------------------------------------------------------------
+// Custom painted widgets
+// ---------------------------------------------------------------------------
 
 fn accent_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let (base, hover) = if enabled {
-        (palette::ACCENT, egui::Color32::from_rgb(32, 108, 214))
+        (palette::ACCENT, Color32::from_rgb(32, 108, 214))
     } else {
         (
-            egui::Color32::from_rgb(198, 212, 230),
-            egui::Color32::from_rgb(198, 212, 230),
+            Color32::from_rgb(198, 212, 230),
+            Color32::from_rgb(198, 212, 230),
         )
     };
-    let text_color = egui::Color32::WHITE;
+    let text_color = Color32::WHITE;
     ui.scope(|ui| {
         let w = &mut ui.style_mut().visuals.widgets;
         w.inactive.bg_fill = base;
         w.inactive.weak_bg_fill = base;
-        w.inactive.bg_stroke = egui::Stroke::NONE;
-        w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_color);
+        w.inactive.bg_stroke = Stroke::NONE;
+        w.inactive.fg_stroke = Stroke::new(1.0_f32, text_color);
         w.hovered.bg_fill = hover;
         w.hovered.weak_bg_fill = hover;
-        w.hovered.bg_stroke = egui::Stroke::NONE;
-        w.hovered.fg_stroke = egui::Stroke::new(1.0_f32, text_color);
+        w.hovered.bg_stroke = Stroke::NONE;
+        w.hovered.fg_stroke = Stroke::new(1.0_f32, text_color);
         w.active.bg_fill = hover;
         w.active.weak_bg_fill = hover;
-        w.active.bg_stroke = egui::Stroke::NONE;
-        w.active.fg_stroke = egui::Stroke::new(1.0_f32, text_color);
+        w.active.bg_stroke = Stroke::NONE;
+        w.active.fg_stroke = Stroke::new(1.0_f32, text_color);
         w.open.bg_fill = base;
         w.open.weak_bg_fill = base;
-        w.open.bg_stroke = egui::Stroke::NONE;
-        w.open.fg_stroke = egui::Stroke::new(1.0_f32, text_color);
+        w.open.bg_stroke = Stroke::NONE;
+        w.open.fg_stroke = Stroke::new(1.0_f32, text_color);
         ui.add_enabled(
             enabled,
             egui::Button::new(
-                egui::RichText::new(label)
+                RichText::new(label)
                     .size(13.0)
                     .strong()
                     .color(text_color),
@@ -776,752 +824,413 @@ fn accent_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Respons
     .inner
 }
 
-fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.scope(|ui| {
-        let w = &mut ui.style_mut().visuals.widgets;
-        let stroke = egui::Stroke::new(1.0_f32, palette::DANGER_BORDER);
-        w.inactive.bg_fill = palette::DANGER_BG;
-        w.inactive.weak_bg_fill = palette::DANGER_BG;
-        w.inactive.bg_stroke = stroke;
-        w.hovered.bg_fill = palette::DANGER_HOVER;
-        w.hovered.weak_bg_fill = palette::DANGER_HOVER;
-        w.hovered.bg_stroke = egui::Stroke::new(1.0_f32, palette::RED);
-        w.active.bg_fill = palette::DANGER_HOVER;
-        w.active.weak_bg_fill = palette::DANGER_HOVER;
-        w.active.bg_stroke = stroke;
-        ui.add(
-            egui::Button::new(egui::RichText::new(label).size(12.0).color(palette::RED))
-                .rounding(egui::Rounding::same(12.0))
-                .min_size(egui::vec2(0.0, 28.0)),
-        )
-    })
-    .inner
-}
-
-fn icon_button(ui: &mut egui::Ui, glyph: &str) -> bool {
-    ui.scope(|ui| {
-        let w = &mut ui.style_mut().visuals.widgets;
-        w.inactive.bg_fill = palette::SOFT;
-        w.inactive.weak_bg_fill = palette::SOFT;
-        w.inactive.bg_stroke = egui::Stroke::NONE;
-        w.hovered.bg_fill = palette::DANGER_BG;
-        w.hovered.weak_bg_fill = palette::DANGER_BG;
-        w.hovered.bg_stroke = egui::Stroke::NONE;
-        w.active.bg_fill = palette::DANGER_BORDER;
-        w.active.weak_bg_fill = palette::DANGER_BORDER;
-        w.active.bg_stroke = egui::Stroke::NONE;
-        ui.add(
-            egui::Button::new(
-                egui::RichText::new(glyph)
-                    .size(15.0)
-                    .color(palette::MUTED),
-            )
-            .rounding(egui::Rounding::same(9.0))
-            .min_size(egui::vec2(26.0, 26.0)),
-        )
-    })
-    .inner
-    .clicked()
-}
-
-fn small_input(ui: &mut egui::Ui, value: &mut String, hint: &str, width: f32) -> egui::Response {
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(egui::RichText::new(hint).color(palette::MUTED))
-            .desired_width(width)
-            .margin(egui::Margin::symmetric(8.0, 5.0)),
-    )
-}
-
-fn state_pill(ui: &mut egui::Ui, state: &AppState) {
-    let (label, color) = match state {
-        AppState::Idle => ("Ready", palette::GREEN),
-        AppState::ListeningVoice => ("Listening", palette::ACCENT),
-        AppState::Typing => ("Typing", palette::ACCENT),
-        AppState::Thinking => ("Thinking...", palette::AMBER),
-        AppState::Acting => ("Acting", palette::TEAL),
-        AppState::Confirming => ("Confirm?", palette::ORANGE),
-    };
-    let bg = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
-    egui::Frame::none()
-        .fill(bg)
-        .rounding(egui::Rounding::same(10.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(label)
-                    .size(11.0)
-                    .strong()
-                    .color(color),
-            );
-        });
-}
-
-fn paint_hand(painter: &egui::Painter, pos: egui::Pos2, moving: bool) {
-    if moving {
-        painter.circle_filled(
-            pos,
-            19.0,
-            egui::Color32::from_rgba_unmultiplied(43, 125, 233, 34),
-        );
-    }
-    // Fingers (index, middle, ring, pinky)
-    let fingers = [
-        (-5.2_f32, 10.0_f32, -7.0_f32),
-        (-1.8, 12.5, -9.0),
-        (1.7, 11.5, -8.0),
-        (5.1, 9.0, -6.0),
-    ];
-    for (dx, h, top_dy) in fingers {
-        let r = egui::Rect::from_min_size(
-            pos + egui::vec2(dx - 1.6, top_dy - 1.0),
-            egui::vec2(3.2, h),
-        );
-        painter.rect_filled(r, egui::Rounding::same(1.6), palette::SKIN);
-        painter.rect_stroke(
-            r,
-            egui::Rounding::same(1.6),
-            egui::Stroke::new(1.0_f32, palette::SKIN_LINE),
-        );
-    }
-    // Thumb
-    let thumb = egui::Rect::from_center_size(pos + egui::vec2(-8.5, 4.0), egui::vec2(4.5, 8.0));
-    painter.rect_filled(thumb, egui::Rounding::same(2.2), palette::SKIN);
-    painter.rect_stroke(
-        thumb,
-        egui::Rounding::same(2.2),
-        egui::Stroke::new(1.0_f32, palette::SKIN_LINE),
-    );
-    // Palm
-    let palm = egui::Rect::from_center_size(pos + egui::vec2(0.0, 5.0), egui::vec2(15.0, 13.0));
-    painter.rect_filled(palm, egui::Rounding::same(5.0), palette::SKIN);
-    painter.rect_stroke(
-        palm,
-        egui::Rounding::same(5.0),
-        egui::Stroke::new(1.0_f32, palette::SKIN_LINE),
-    );
-}
-
-fn hand_stage(
-    ui: &mut egui::Ui,
-    hand_x: f32,
-    hand_y: f32,
-    target_x: f32,
-    target_y: f32,
-    moving: bool,
+/// The glass orb with the dark play/cursor glyph.
+fn paint_orb(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    hovered: bool,
+    thinking: bool,
+    time: f32,
 ) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 84.0),
-        egui::Sense::hover(),
+    let pulse = if thinking {
+        1.0 + 0.035 * (time * 5.0).sin()
+    } else if hovered {
+        1.04
+    } else {
+        1.0
+    };
+    let r = radius * pulse;
+
+    // Soft drop shadow
+    for i in 0..5 {
+        let rr = r + 1.0 + i as f32 * 2.5;
+        let alpha = 16 - i * 3;
+        painter.circle_filled(
+            center + egui::vec2(0.0, 6.0),
+            rr,
+            Color32::from_rgba_unmultiplied(20, 35, 60, alpha),
+        );
+    }
+
+    // Outer glass rim
+    painter.circle_filled(
+        center,
+        r + 2.5,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 130),
     );
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, egui::Rounding::same(16.0), palette::PANEL);
+
+    // Glass body: triangle fan whose center vertex is shifted to the top-left,
+    // so the fill fades from a bright core to a bluish rim.
+    let lit = center + egui::vec2(-r * 0.30, -r * 0.34);
+    let core = if hovered {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 252)
+    } else {
+        Color32::from_rgba_unmultiplied(246, 250, 255, 246)
+    };
+    let rim_color = Color32::from_rgba_unmultiplied(186, 204, 224, 238);
+    let segments = 48usize;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(lit, core);
+    for i in 0..segments {
+        let a = i as f32 / segments as f32 * std::f32::consts::TAU;
+        mesh.colored_vertex(center + egui::vec2(a.cos(), a.sin()) * r, rim_color);
+    }
+    for i in 0..segments {
+        mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % segments) as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+
+    // Rim highlights
+    painter.circle_stroke(
+        center,
+        r - 0.8,
+        Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
+    );
+    painter.circle_stroke(
+        center,
+        r - 4.5,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
+    );
+
+    // Bottom inner shade (gives the glass some thickness)
+    let arc: Vec<Pos2> = (0..=20)
+        .map(|i| {
+            let a = std::f32::consts::PI * (0.12 + 0.76 * i as f32 / 20.0);
+            center + egui::vec2(a.cos(), a.sin()) * (r - 5.0)
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        arc,
+        Stroke::new(2.2_f32, Color32::from_rgba_unmultiplied(120, 146, 178, 70)),
+    ));
+
+    // Specular highlights
+    painter.circle_filled(
+        center + egui::vec2(-r * 0.36, -r * 0.42),
+        r * 0.22,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+    );
+    painter.circle_filled(
+        center + egui::vec2(r * 0.34, r * 0.10),
+        r * 0.09,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 120),
+    );
+
+    // Dark cursor/play glyph with rounded corners
+    let ink = palette::INK;
+    let g = center + egui::vec2(r * 0.05, 0.0);
+    let s = r * 0.30;
+    let pts = vec![
+        g + egui::vec2(-s * 0.72, -s),
+        g + egui::vec2(-s * 0.72, s),
+        g + egui::vec2(s * 1.05, 0.0),
+    ];
+    for p in &pts {
+        painter.circle_filled(*p, 2.4, ink);
+    }
+    painter.add(egui::Shape::convex_polygon(pts, ink, Stroke::NONE));
+
+    // Spinner while the AI is thinking
+    if thinking {
+        let start = time * 4.5;
+        let pts: Vec<Pos2> = (0..=28)
+            .map(|i| {
+                let a = start + (i as f32 / 28.0) * 1.7;
+                center + egui::vec2(a.cos(), a.sin()) * (r + 8.0)
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            pts,
+            Stroke::new(3.2_f32, palette::ACCENT),
+        ));
+    }
+}
+
+/// The white pill below the orb: status dot + label + black stop-circle button.
+fn paint_pill(
+    painter: &egui::Painter,
+    rect: Rect,
+    stop_center: Pos2,
+    galley: &Arc<egui::Galley>,
+    dot_color: Color32,
+    hovered: bool,
+    stop_hovered: bool,
+    stop_pressed: bool,
+) {
+    let rounding = egui::Rounding::same(rect.height() * 0.5);
+
+    // Soft shadow
+    painter.rect_filled(
+        rect.translate(egui::vec2(0.0, 5.0)),
+        rounding,
+        Color32::from_rgba_unmultiplied(15, 25, 40, 20),
+    );
+    painter.rect_filled(
+        rect.translate(egui::vec2(0.0, 2.0)),
+        rounding,
+        Color32::from_rgba_unmultiplied(15, 25, 40, 26),
+    );
+
+    // White pill
+    let fill = if hovered {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 253)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 240)
+    };
+    painter.rect_filled(rect, rounding, fill);
     painter.rect_stroke(
         rect,
-        egui::Rounding::same(16.0),
-        egui::Stroke::new(1.0_f32, palette::BORDER_SOFT),
+        rounding,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 255)),
     );
 
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let map = |x: f32, y: f32| -> egui::Pos2 {
-        let nx = (x / 1920.0).clamp(0.0, 1.0);
-        let ny = (y / 1080.0).clamp(0.0, 1.0);
-        egui::pos2(
-            lerp(rect.left() + 26.0, rect.right() - 26.0, nx),
-            lerp(rect.top() + 20.0, rect.bottom() - 20.0, ny),
-        )
+    // Status dot
+    let dot = egui::pos2(rect.left() + 18.5, rect.center().y);
+    painter.circle_filled(
+        dot,
+        6.0,
+        Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 44),
+    );
+    painter.circle_filled(dot, 3.2, dot_color);
+
+    // Label
+    painter.galley(
+        egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y * 0.5),
+        galley.clone(),
+        palette::INK,
+    );
+
+    // Black stop-circle button with a white square
+    let r = if stop_pressed {
+        10.0
+    } else if stop_hovered {
+        11.8
+    } else {
+        11.0
     };
-
-    // Subtle dot grid (a mini map of the screen)
-    let cols = 13;
-    let rows = 4;
-    for cx in 0..cols {
-        for cy in 0..rows {
-            let p = egui::pos2(
-                lerp(
-                    rect.left() + 20.0,
-                    rect.right() - 20.0,
-                    cx as f32 / (cols - 1) as f32,
-                ),
-                lerp(
-                    rect.top() + 16.0,
-                    rect.bottom() - 16.0,
-                    cy as f32 / (rows - 1) as f32,
-                ),
-            );
-            painter.circle_filled(p, 1.2, egui::Color32::from_rgb(205, 218, 232));
-        }
-    }
-
-    if moving {
-        let target = map(target_x, target_y);
-        painter.circle_stroke(target, 9.0, egui::Stroke::new(1.5_f32, palette::ACCENT));
-        painter.circle_filled(target, 2.5, palette::ACCENT);
-    }
-    let pos = map(hand_x, hand_y);
-    paint_hand(&painter, pos, moving);
+    let stop_fill = if stop_hovered {
+        Color32::from_rgb(48, 52, 60)
+    } else {
+        Color32::from_rgb(17, 19, 24)
+    };
+    painter.circle_filled(
+        stop_center + egui::vec2(0.0, 1.5),
+        r + 1.0,
+        Color32::from_rgba_unmultiplied(10, 15, 25, 40),
+    );
+    painter.circle_filled(stop_center, r, stop_fill);
+    painter.rect_filled(
+        Rect::from_center_size(stop_center, egui::vec2(8.0, 8.0)),
+        egui::Rounding::same(1.6),
+        Color32::WHITE,
+    );
 }
+
+// ---------------------------------------------------------------------------
+// eframe app
+// ---------------------------------------------------------------------------
 
 impl eframe::App for NexyApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Transparent around the rounded card (floating window).
+        // Fully transparent around the floating orb, pill and panel.
         [0.0, 0.0, 0.0, 0.0]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_hand();
-
-        let mut request_input_focus = false;
-
-        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::Space)) {
-            self.emergency_stop();
-        } else if ctx.input(|i| {
-            i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Space)
-        }) {
-            match self.state {
-                AppState::Idle => {
-                    self.state = AppState::Typing;
-                    request_input_focus = true;
-                }
-                AppState::Typing => self.state = AppState::Idle,
-                _ => {}
-            }
+        // 1. Events from background threads (hotkeys, AI worker, action workers).
+        let mut events = Vec::new();
+        while let Ok(event) = self.rx.try_recv() {
+            events.push(event);
+        }
+        for event in events {
+            self.handle_event(ctx, event);
         }
 
-        // ----- Light style, no purple -----
-        let mut style = (*ctx.style()).clone();
-        style.visuals = egui::Visuals::light();
-        style.visuals.override_text_color = Some(palette::TEXT);
-        style.visuals.panel_fill = egui::Color32::TRANSPARENT;
-        style.visuals.window_fill = palette::CARD;
-        style.visuals.window_stroke = egui::Stroke::new(1.0_f32, palette::BORDER);
-        style.visuals.window_rounding = egui::Rounding::same(18.0);
-        style.visuals.menu_rounding = egui::Rounding::same(12.0);
-        style.visuals.window_shadow = egui::Shadow {
-            offset: egui::vec2(0.0, 10.0),
-            blur: 30.0,
-            spread: 0.0,
-            color: egui::Color32::from_black_alpha(40),
-        };
-        style.visuals.extreme_bg_color = egui::Color32::from_rgb(243, 247, 252);
-        style.visuals.faint_bg_color = palette::PANEL;
-        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, palette::BORDER_SOFT);
-        style.visuals.widgets.inactive.bg_fill = palette::SOFT;
-        style.visuals.widgets.inactive.weak_bg_fill = palette::SOFT;
-        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, palette::BORDER);
-        style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, palette::TEXT);
-        style.visuals.widgets.hovered.bg_fill = palette::SOFT_HOVER;
-        style.visuals.widgets.hovered.weak_bg_fill = palette::SOFT_HOVER;
-        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, palette::BORDER);
-        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, palette::TEXT);
-        style.visuals.widgets.active.bg_fill = palette::SOFT_ACTIVE;
-        style.visuals.widgets.active.weak_bg_fill = palette::SOFT_ACTIVE;
-        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, palette::ACCENT);
-        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, palette::TEXT);
-        style.visuals.widgets.open.bg_fill = palette::SOFT;
-        style.visuals.widgets.open.weak_bg_fill = palette::SOFT;
-        style.visuals.selection.bg_fill = egui::Color32::from_rgb(205, 226, 252);
-        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, palette::ACCENT_DARK);
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.interact_size.y = 28.0;
-        ctx.set_style(style);
+        // 2. Advance the hand (may perform a click on arrival and start the next action).
+        self.update_hand(ctx);
 
-        // ----- Confirmation modal -----
-        if self.state == AppState::Confirming {
-            if let Some(prompt) = self.confirmation_prompt.clone() {
-                egui::Window::new("Confirm action")
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                    .default_width(300.0)
-                    .show(ctx, |ui| {
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&prompt)
-                                    .size(14.0)
-                                    .color(palette::TEXT),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if accent_button(ui, "Yes", true).clicked() {
-                                self.confirm_action(true);
-                            }
-                            if pill_button(ui, "No", false) {
-                                self.confirm_action(false);
-                            }
-                        });
-                    });
-            }
+        // 3. Anchor the window at the top center of the primary monitor and
+        //    resize between the compact orb and the expanded panel.
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let (screen_w_px, _) = win::primary_screen_size();
+        let screen_w = screen_w_px as f32 / ppp;
+        let want_h = if self.expanded { EXPANDED_H } else { COLLAPSED_H };
+        let layout_changed = self.applied_layout != Some(self.expanded)
+            || (self.applied_ppp - ppp).abs() > 0.01
+            || (self.applied_screen_w - screen_w).abs() > 1.0;
+        if layout_changed {
+            let x = ((screen_w - WIN_W) * 0.5).max(0.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, TOP_Y)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIN_W, want_h)));
+            self.applied_layout = Some(self.expanded);
+            self.applied_ppp = ppp;
+            self.applied_screen_w = screen_w;
         }
 
-        // ----- Floating card -----
+        // 4. Light style (no purple).
+        apply_style(ctx);
+
+        // Esc closes the panel (emergency stop has its own hotkey).
+        if self.expanded
+            && self.phase != Phase::Thinking
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.expanded = false;
+            ctx.request_repaint();
+        }
+
+        let now = ctx.input(|i| i.time) as f32;
+        let mut orb_clicked = false;
+        let mut pill_clicked = false;
+        let mut stop_clicked = false;
+        let mut submit_now = false;
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().inner_margin(egui::Margin::same(14.0)))
+            .frame(egui::Frame::none())
             .show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(palette::CARD)
-                    .rounding(egui::Rounding::same(22.0))
-                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
-                    .shadow(egui::Shadow {
-                        offset: egui::vec2(0.0, 8.0),
-                        blur: 26.0,
-                        spread: 0.0,
-                        color: egui::Color32::from_black_alpha(44),
-                    })
-                    .inner_margin(egui::Margin::same(18.0))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                // Header (draggable, except the close button)
-                                let header_rect = ui
-                                    .horizontal(|ui| {
-                                        let (dot, _) = ui.allocate_exact_size(
-                                            egui::vec2(28.0, 28.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        let c = dot.center();
-                                        ui.painter().circle_filled(c, 13.0, palette::ACCENT);
-                                        ui.painter().circle_filled(
-                                            c + egui::vec2(3.5, -3.0),
-                                            4.0,
-                                            egui::Color32::from_rgb(120, 185, 255),
-                                        );
-                                        ui.painter().circle_filled(c, 4.0, egui::Color32::WHITE);
-                                        ui.add_space(2.0);
-                                        ui.label(
-                                            egui::RichText::new("Nexy")
-                                                .size(18.0)
-                                                .strong()
-                                                .color(palette::TEXT),
-                                        );
-                                        state_pill(ui, &self.state);
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if icon_button(ui, "Ã—") {
-                                                    ctx.send_viewport_cmd(
-                                                        egui::ViewportCommand::Close,
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    })
-                                    .response
-                                    .rect;
-                                let drag_rect = egui::Rect::from_min_max(
-                                    header_rect.min,
-                                    egui::pos2(
-                                        (header_rect.max.x - 40.0).max(header_rect.min.x),
-                                        header_rect.max.y,
-                                    ),
-                                );
-                                let drag = ui.interact(
-                                    drag_rect,
-                                    egui::Id::new("nexy_header_drag"),
-                                    egui::Sense::click_and_drag(),
-                                );
-                                if drag.drag_started() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                                }
+                let full = ui.max_rect();
+                let cx = full.center().x;
 
-                                ui.add_space(2.0);
+                // ----- Orb -----
+                let orb_center = egui::pos2(cx, ORB_CY);
+                let orb_rect = Rect::from_center_size(orb_center, egui::vec2(96.0, 96.0));
+                let orb_resp = ui
+                    .interact(orb_rect, ui.id().with("nexy_orb"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let thinking = self.phase == Phase::Thinking;
+                paint_orb(
+                    ui.painter(),
+                    orb_center,
+                    ORB_R,
+                    orb_resp.hovered(),
+                    thinking,
+                    now,
+                );
+                if orb_resp.clicked() {
+                    orb_clicked = true;
+                }
 
-                                if self.api_key.is_none() {
-                                    egui::Frame::none()
-                                        .fill(egui::Color32::from_rgb(255, 246, 232))
-                                        .stroke(egui::Stroke::new(
-                                            1.0_f32,
-                                            egui::Color32::from_rgb(250, 219, 170),
-                                        ))
-                                        .rounding(egui::Rounding::same(12.0))
-                                        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(
-                                                        "NEXY_API_KEY is missing. Add it to nexy-desktop/.env and restart.",
-                                                    )
-                                                    .size(12.0)
-                                                    .color(egui::Color32::from_rgb(156, 96, 20)),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                    ui.add_space(2.0);
-                                }
+                // ----- Pill (status + stop button) -----
+                let status = self.status_label();
+                let galley = ui.painter().layout_no_wrap(
+                    status.to_string(),
+                    FontId::proportional(13.5),
+                    palette::INK,
+                );
+                let pill_w = (galley.size().x + 71.0).max(150.0);
+                let pill_rect = Rect::from_center_size(
+                    egui::pos2(cx, PILL_TOP + PILL_H * 0.5),
+                    egui::vec2(pill_w, PILL_H),
+                );
+                let stop_center =
+                    egui::pos2(pill_rect.right() - 9.0 - 11.0, pill_rect.center().y);
+                let stop_rect = Rect::from_center_size(stop_center, egui::vec2(30.0, 30.0));
 
-                                // Prompt input
-                                let input_active = self.state == AppState::Typing;
-                                egui::Frame::none()
-                                    .fill(palette::SOFT)
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        if input_active {
-                                            palette::ACCENT
-                                        } else {
-                                            palette::BORDER
-                                        },
-                                    ))
-                                    .rounding(egui::Rounding::same(14.0))
-                                    .inner_margin(egui::Margin::symmetric(12.0, 7.0))
-                                    .show(ui, |ui| {
-                                        let send_enabled = !self.input_text.trim().is_empty();
-                                        let mut send_clicked = false;
-                                        let mut enter_pressed = false;
-                                        ui.horizontal(|ui| {
-                                            let button_w = 62.0;
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(&mut self.input_text)
-                                                    .id(egui::Id::new("nexy_input"))
-                                                    .hint_text(
-                                                        egui::RichText::new(
-                                                            "Ask Nexy anything...",
-                                                        )
-                                                        .color(palette::MUTED),
-                                                    )
-                                                    .desired_width(
-                                                        (ui.available_width() - button_w - 6.0)
-                                                            .max(80.0),
-                                                    )
-                                                    .frame(false)
-                                                    .margin(egui::Margin::symmetric(2.0, 6.0)),
-                                            );
-                                            if request_input_focus {
-                                                resp.request_focus();
-                                            }
-                                            if resp.lost_focus()
-                                                && ui.input(|i| {
-                                                    i.key_pressed(egui::Key::Enter)
-                                                })
-                                            {
-                                                enter_pressed = true;
-                                            }
-                                            send_clicked =
-                                                accent_button(ui, "Send", send_enabled).clicked();
-                                        });
-                                        if send_clicked || enter_pressed {
-                                            let prompt = self.input_text.trim().to_string();
-                                            if !prompt.is_empty() {
-                                                self.input_text.clear();
-                                                self.submit_prompt(prompt);
-                                            }
-                                        }
-                                    });
+                // The stop button is registered after the pill so it sits on top
+                // of it for mouse hit-testing.
+                let pill_resp = ui
+                    .interact(pill_rect, ui.id().with("nexy_pill"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let stop_resp = ui
+                    .interact(stop_rect, ui.id().with("nexy_stop"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                                ui.add_space(2.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Ctrl + Space focus  Â·  Ctrl + Alt + Space emergency",
-                                    )
-                                    .size(10.5)
-                                    .color(palette::MUTED),
-                                );
-                                ui.add_space(2.0);
+                let pointer = ui.ctx().pointer_interact_pos();
+                let over_stop = pointer
+                    .map(|p| stop_rect.contains(p))
+                    .unwrap_or(false)
+                    || stop_resp.is_pointer_button_down_on();
+                paint_pill(
+                    ui.painter(),
+                    pill_rect,
+                    stop_center,
+                    &galley,
+                    self.status_dot_color(),
+                    pill_resp.hovered() && !over_stop,
+                    stop_resp.hovered() || stop_resp.is_pointer_button_down_on(),
+                    stop_resp.is_pointer_button_down_on(),
+                );
+                if stop_resp.clicked() {
+                    stop_clicked = true;
+                } else if pill_resp.clicked() && !over_stop {
+                    pill_clicked = true;
+                }
 
-                                // Response bubble
-                                ui.label(
-                                    egui::RichText::new("RESPONSE")
-                                        .size(10.5)
-                                        .strong()
-                                        .color(palette::MUTED),
-                                );
-                                egui::Frame::none()
-                                    .fill(palette::PANEL)
-                                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_SOFT))
-                                    .rounding(egui::Rounding::same(16.0))
-                                    .inner_margin(egui::Margin::same(12.0))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.set_min_height(56.0);
-                                        egui::ScrollArea::vertical()
-                                            .max_height(150.0)
-                                            .auto_shrink([false, true])
-                                            .show(ui, |ui| {
-                                                if self.output_text.trim().is_empty() {
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            "Nexy's reply will appear here.",
-                                                        )
-                                                        .size(13.0)
-                                                        .italics()
-                                                        .color(palette::MUTED),
-                                                    );
-                                                } else {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&self.output_text)
-                                                                .size(13.5)
-                                                                .color(palette::TEXT),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                }
-                                            });
-                                    });
-
-                                ui.add_space(2.0);
-
-                                // Quick actions
-                                ui.horizontal_wrapped(|ui| {
-                                    if pill_button(ui, "Capture screen", false) {
-                                        self.capture_screen();
-                                    }
-                                    if pill_button(ui, "Voice test", self.show_voice_panel) {
-                                        self.show_voice_panel = !self.show_voice_panel;
-                                    }
-                                    if pill_button(ui, "Hand: button", false) {
-                                        self.move_hand_towards(400.0, 300.0);
-                                    }
-                                    if pill_button(ui, "Hand: home", false) {
-                                        self.move_hand_towards(100.0, 100.0);
-                                    }
-                                });
-                                if let Some(sc) = &self.screen_captured {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Screen captured: {}x{} ({:.1}s ago, not saved to disk)",
-                                            sc.width,
-                                            sc.height,
-                                            sc.captured_at.elapsed().as_secs_f32()
-                                        ))
-                                        .size(11.0)
-                                        .color(palette::MUTED),
-                                    );
-                                }
-
-                                // Voice test panel (type to simulate speaking)
-                                if self.show_voice_panel
-                                    || self.state == AppState::ListeningVoice
-                                {
-                                    ui.add_space(2.0);
-                                    egui::Frame::none()
-                                        .fill(egui::Color32::from_rgb(246, 250, 254))
-                                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER_SOFT))
-                                        .rounding(egui::Rounding::same(14.0))
-                                        .inner_margin(egui::Margin::same(12.0))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Voice test (type to simulate)",
-                                                )
-                                                .size(12.0)
-                                                .strong()
-                                                .color(palette::TEXT),
-                                            );
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.voice_test_text,
-                                                )
-                                                .hint_text(
-                                                    egui::RichText::new(
-                                                        "What you would say...",
-                                                    )
-                                                    .color(palette::MUTED),
-                                                )
-                                                .desired_width(f32::INFINITY)
-                                                .margin(egui::Margin::symmetric(10.0, 6.0)),
-                                            );
-                                            let enter = resp.lost_focus()
-                                                && ui.input(|i| {
-                                                    i.key_pressed(egui::Key::Enter)
-                                                });
-                                            let can_send =
-                                                !self.voice_test_text.trim().is_empty();
-                                            let mut send = false;
-                                            ui.horizontal(|ui| {
-                                                send = accent_button(
-                                                    ui,
-                                                    "Send as voice",
-                                                    can_send,
-                                                )
-                                                .clicked();
-                                                if pill_button(ui, "Hide", false) {
-                                                    self.show_voice_panel = false;
-                                                }
-                                            });
-                                            if enter || send {
-                                                let prompt =
-                                                    self.voice_test_text.trim().to_string();
-                                                if !prompt.is_empty() {
-                                                    self.voice_test_text.clear();
-                                                    self.submit_prompt(prompt);
-                                                }
-                                            }
-                                        });
-                                }
-
-                                // Visible hand (mini map + animated hand)
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Visible hand")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(palette::TEXT),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let status = if self.hand_moving {
-                                                "moving..."
-                                            } else {
-                                                "idle"
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "({:.0}, {:.0})  {status}",
-                                                    self.hand_x, self.hand_y
-                                                ))
-                                                .size(11.0)
-                                                .color(if self.hand_moving {
-                                                    palette::ACCENT_DARK
-                                                } else {
-                                                    palette::MUTED
-                                                }),
-                                            );
-                                        },
-                                    );
-                                });
-                                hand_stage(
-                                    ui,
-                                    self.hand_x,
-                                    self.hand_y,
-                                    self.hand_target_x,
-                                    self.hand_target_y,
-                                    self.hand_moving,
-                                );
-
-                                // Manual controls (kept out of the way)
-                                ui.add_space(2.0);
-                                egui::CollapsingHeader::new(
-                                    egui::RichText::new("Manual controls (testing)")
-                                        .size(12.5)
-                                        .color(palette::MUTED),
-                                )
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("Click at x,y:")
-                                                .size(12.5)
-                                                .color(palette::TEXT),
-                                        );
-                                        small_input(ui, &mut self.click_coords, "x,y", 96.0);
-                                        if pill_button(ui, "Click", false) {
-                                            let coords = self.click_coords.trim().to_string();
-                                            self.perform_pc_action("click", &coords);
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        if pill_button(ui, "Key: Enter", false) {
-                                            self.perform_pc_action("key", "enter");
-                                        }
-                                        if pill_button(ui, "Key: Esc", false) {
-                                            self.perform_pc_action("key", "esc");
-                                        }
-                                        if pill_button(ui, "Key: Space", false) {
-                                            self.perform_pc_action("key", "space");
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("Type text:")
-                                                .size(12.5)
-                                                .color(palette::TEXT),
-                                        );
-                                        small_input(ui, &mut self.type_text, "text to type", 130.0);
-                                        if pill_button(ui, "Type", false) {
-                                            let t = self.type_text.trim().to_string();
-                                            if !t.is_empty() {
-                                                self.perform_pc_action("type", &t);
-                                                self.type_text.clear();
-                                            }
-                                        }
-                                    });
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Dangerous actions (require confirmation):",
-                                        )
-                                        .size(11.0)
-                                        .color(palette::MUTED),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        if danger_button(ui, "Delete file example.txt").clicked() {
-                                            self.request_confirmation(
-                                                "Delete file example.txt?".to_string(),
-                                            );
-                                        }
-                                        if danger_button(ui, "Send email").clicked() {
-                                            self.request_confirmation(
-                                                "Send email?".to_string(),
-                                            );
-                                        }
-                                        if danger_button(ui, "Install package").clicked() {
-                                            self.request_confirmation(
-                                                "Install package?".to_string(),
-                                            );
-                                        }
-                                    });
-                                });
-
-                                // Emergency stop
-                                ui.add_space(4.0);
-                                let stop_clicked = ui
-                                    .scope(|ui| {
-                                        let w = &mut ui.style_mut().visuals.widgets;
-                                        w.inactive.bg_fill = palette::DANGER_BG;
-                                        w.inactive.weak_bg_fill = palette::DANGER_BG;
-                                        w.inactive.bg_stroke = egui::Stroke::new(
-                                            1.0_f32,
-                                            palette::DANGER_BORDER,
-                                        );
-                                        w.hovered.bg_fill = palette::DANGER_HOVER;
-                                        w.hovered.weak_bg_fill = palette::DANGER_HOVER;
-                                        w.hovered.bg_stroke =
-                                            egui::Stroke::new(1.0_f32, palette::RED);
-                                        w.active.bg_fill =
-                                            egui::Color32::from_rgb(250, 210, 210);
-                                        w.active.weak_bg_fill =
-                                            egui::Color32::from_rgb(250, 210, 210);
-                                        w.active.bg_stroke =
-                                            egui::Stroke::new(1.0_f32, palette::RED);
-                                        ui.add_sized(
-                                            egui::vec2(ui.available_width(), 36.0),
-                                            egui::Button::new(
-                                                egui::RichText::new(
-                                                    "Stop everything   (Ctrl + Alt + Space)",
-                                                )
-                                                .size(13.0)
-                                                .strong()
-                                                .color(palette::RED),
-                                            )
-                                            .rounding(egui::Rounding::same(13.0)),
-                                        )
-                                    })
-                                    .inner
-                                    .clicked();
-                                if stop_clicked {
-                                    self.emergency_stop();
-                                }
-                            });
+                // ----- Expanded panel -----
+                if self.expanded {
+                    let card_rect = Rect::from_min_size(
+                        egui::pos2(cx - CARD_W * 0.5, CARD_TOP),
+                        egui::vec2(CARD_W, CARD_H),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                        self.panel_ui(ui, card_rect, &mut submit_now);
                     });
+                }
             });
 
-        if self.hand_moving {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        // 5. Apply the intents collected from the UI.
+        if stop_clicked {
+            self.emergency_stop(ctx);
+        } else {
+            if orb_clicked || pill_clicked {
+                self.toggle_input(ctx);
+            }
+            if submit_now {
+                let prompt = self.input_text.trim().to_string();
+                if !prompt.is_empty() && self.phase != Phase::Thinking {
+                    self.input_text.clear();
+                    self.submit_prompt(ctx, prompt);
+                }
+            }
+        }
+
+        // 6. Visible hand: native layered, click-through overlay window.
+        if let Some(overlay) = self.hand_overlay.as_mut() {
+            match &self.hand {
+                Some(h) => {
+                    let tip_phys = (h.tip.x * ppp, h.tip.y * ppp);
+                    let elapsed = h.start.elapsed().as_secs_f32();
+                    let click_elapsed = h.click_at.map(|t| t.elapsed().as_secs_f32());
+                    let result = overlay.show(tip_phys, ppp, elapsed, !h.arrived, click_elapsed);
+                    if let Err(err) = result {
+                        if self.hand_overlay_error.as_deref() != Some(err.as_str()) {
+                            self.output_text.push_str(&format!("\n[Hand overlay error: {err}]"));
+                            self.hand_overlay_error = Some(err);
+                        }
+                    }
+                }
+                None => overlay.hide(),
+            }
+        }
+
+        // 7. Keep animating while something moves or spins.
+        if self.hand.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.phase == Phase::Thinking {
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 }
 
 fn main() -> eframe::Result {
+    // If anything panics, leave a note in %TEMP%\nexy-crash.log (the release
+    // build has no console to print to).
+    std::panic::set_hook(Box::new(|info| {
+        let path = std::env::temp_dir().join("nexy-crash.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "[{:?}] {info}", std::time::SystemTime::now());
+        }
+    }));
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([460.0, 680.0])
+            .with_inner_size([WIN_W, COLLAPSED_H])
             .with_title("Nexy")
             .with_decorations(false)
             .with_transparent(true)
@@ -1535,4 +1244,3 @@ fn main() -> eframe::Result {
         Box::new(|cc| Ok(Box::new(NexyApp::new(cc)))),
     )
 }
-

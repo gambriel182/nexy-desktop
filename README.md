@@ -14,7 +14,6 @@
 [![egui](https://img.shields.io/badge/GUI-egui%200.29-FF7A00?style=for-the-badge)](https://github.com/emilk/egui)
 [![NVIDIA](https://img.shields.io/badge/AI-NVIDIA%20Nemotron-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://integrate.api.nvidia.com/)
 [![Windows API](https://img.shields.io/badge/Screen%20%26%20Input-Windows%20API-0078D6?style=for-the-badge&logo=windows&logoColor=white)](#how-it-works)
-[![cpal](https://img.shields.io/badge/Audio-cpal-6E4C13?style=for-the-badge)](#roadmap)
 
 <br>
 
@@ -26,14 +25,11 @@
 
 ## About
 
-**Nexy** is a desktop assistant written in **Rust** for Windows. It sees the screen, takes actions on the PC, and shows a hand moving in real time while it works.
+**Nexy** is a desktop assistant written in **Rust** for Windows. It looks at your screen when you ask it something, then acts on the PC on its own — clicking, pressing keys, typing and waiting — while a hand moves across the screen to show where it is working.
 
-You can talk to it in two ways:
+You open it with a keyboard shortcut (`Ctrl + Space`), type a request (for example "click the console, type a greeting and press Enter") and Nexy does the rest. `Ctrl + Alt + Space` (or the black stop button) halts it at any moment.
 
-- **Keyboard shortcut** → opens a text box
-- **Say "Nexy"** → opens the microphone waves with a send button (text-simulation panel available for testing)
-
-> Built from the project rules (no invented features, safety first).
+> Status below reflects what was actually tested on Windows 11 with the current code. Nothing is listed as working unless it was run and observed.
 
 ---
 
@@ -41,15 +37,19 @@ You can talk to it in two ways:
 
 | | Feature | Status |
 |---|---|---|
-| ⌨️ | Global-style shortcut `Ctrl + Space` to open the text box | ✅ Works (window focused) |
-| 🎙️ | Voice keyword "Nexy" + microphone waves | 🧪 Text-simulation panel available |
-| 👁️ | Screen capture via Windows API (`BitBlt`) | ✅ Captures (pixels API ready) |
-| 🤖 | NVIDIA Nemotron AI connection | ✅ Works |
-| 🖐️ | Visible hand animation moving to targets | ✅ Works |
-| 🖱️ | PC actions: click, keys, type, wait | ✅ Works |
-| 🛑 | Emergency key `Ctrl + Alt + Space` stops everything | ✅ Works |
-| ✅ | Confirmation before delete / send / install | ✅ Works |
-| 🔒 | API key never stored in the repository | ✅ Works |
+| 🟢 | Floating orb UI at top center + white status pill + black stop button (light theme, no purple) | ✅ Works |
+| ⌨️ | Global shortcut `Ctrl + Space` opens/closes the text box (works when Nexy is not focused) | ✅ Works |
+| 🛑 | Global emergency stop `Ctrl + Alt + Space` (works unfocused) | ✅ Works — stops typing, waits, hand animation, queued actions and in-flight AI requests |
+| 👁️ | Eyes: hide Nexy, capture the whole virtual desktop (GDI `BitBlt`), downscale + JPEG + base64 in memory, send with the request to the NVIDIA vision model | ⚠️ Capture, image preparation and request sending work; the NVIDIA vision model currently answers `503 content safety screening is temporarily unavailable`, so a real model reply has not been seen yet |
+| 🤖 | NVIDIA Nemotron vision reply parsing (message + point + actions) and coordinate mapping | 🧪 Works on injected model replies; live vision reply blocked by the 503 above (text-only requests to the same endpoint work) |
+| 🖐️ | Visible hand: separate native layered window (real per-pixel transparency, click-through, always on top, never steals focus) | ✅ Works |
+| 🖱️ | PC actions: click, key (Enter/Esc/Space/Tab/Backspace), type any Unicode text, wait — executed automatically in order, no confirmation asked | ✅ Works (verified end-to-end on a real terminal with an injected model reply: hand glided to the console, clicked, typed, pressed Enter, waited) |
+| 🎯 | Hand points at `target` without clicking when the reply proposes no actions | ✅ Works |
+| ⌨️ | Keys and typed text go to the user's app (focus is handed back from Nexy to the last foreground app before sending input) | ✅ Works |
+| 🎙️ | Voice: saying "Nexy" opens microphone waves + send button | ❌ To do (not implemented) |
+| 📱 | Mobile app in Rust (eyes + mouth) | ❌ To do (second app) |
+
+There is **no** delete / send / install action type: the model can only propose the four fixed actions above.
 
 ---
 
@@ -60,11 +60,11 @@ You can talk to it in two ways:
 | Technology | What it is used for |
 |---|---|
 | [![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/) | Language of the whole app |
-| [![egui / eframe](https://img.shields.io/badge/egui%20%2F%20eframe-0.29-FF7A00?style=flat-square)](https://github.com/emilk/egui) | Light GUI, text box, overlay, visible hand |
+| [![egui / eframe](https://img.shields.io/badge/egui%20%2F%20eframe-0.29-FF7A00?style=flat-square)](https://github.com/emilk/egui) | Light transparent GUI: orb, pill, text box, reply panel |
 | [![NVIDIA Nemotron](https://img.shields.io/badge/NVIDIA%20Nemotron-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://integrate.api.nvidia.com/) | Brain and eyes (API) |
-| [![Windows API](https://img.shields.io/badge/Windows%20API-0078D6?style=flat-square&logo=windows&logoColor=white)](#) | Screen capture and keyboard/mouse input |
+| [![Windows API](https://img.shields.io/badge/Windows%20API-0078D6?style=flat-square&logo=windows&logoColor=white)](#) | Screen capture, `SendInput` mouse/keyboard, layered hand window, global hotkeys |
 | [![reqwest](https://img.shields.io/badge/reqwest-HTTP%20client-2B6CB0?style=flat-square)](#) | Calls to the NVIDIA API |
-| [![cpal](https://img.shields.io/badge/cpal-Audio-6E4C13?style=flat-square)](#) | Microphone capture (voice) |
+| [![image](https://img.shields.io/badge/image-JPEG%20encoding-4B8BBE?style=flat-square)](#) | Downscale + JPEG compression of the screenshot |
 | [![dotenvy](https://img.shields.io/badge/dotenvy-.env-4B8BBE?style=flat-square)](#) | Loads the API key from `.env` |
 
 </div>
@@ -74,43 +74,41 @@ You can talk to it in two ways:
 ## How It Works
 
 ```text
-  User
-   │   Ctrl + Space  ──▶  text box
-   │   "Nexy"        ──▶  microphone waves (text test panel)
+  You
+   │   Ctrl + Space  ──▶  text box (typed request + Enter)
    ▼
-┌──────────────┐      ┌──────────────────────────┐
-│   Nexy app   │ ───▶ │ NVIDIA API               │
-│  (egui GUI)  │      │ nemotron-3.5-super-vl    │
-└──────────────┘      └──────────────────────────┘
-       │                         │
-       │   JSON: message + actions
-       ▼
-┌───────────────────────────────────────────────┐
-│  Safe actions → executed immediately          │
-│    click · key · type · wait                  │
-│                                               │
-│  Dangerous actions → confirmation modal       │
-│    delete · send · install                    │
-└───────────────────────────────────────────────┘
+┌─────────────────────┐        ┌─────────────────────────────────────┐
+│  Nexy (egui window) │ ─────▶ │ NVIDIA API (vision)                 │
+│  orb + pill + panel │        │ nemotron-3.5-super-vl-120b-a12b     │
+└─────────────────────┘        └─────────────────────────────────────┘
+   │  hides itself, captures the screen (memory only), sends JPEG
+   │  ◀── JSON: message + target + actions
+   ▼
+  Actions run automatically, one after another:
+    click (hand glides there, clicks on arrival) · type · key · wait
+   │
+   └── Ctrl + Alt + Space or the black stop button ──▶ everything halts
 ```
 
-The AI is instructed to reply only with a JSON object:
+The model is told to reply with one JSON object only:
 
 ```json
 {
   "message": "Short reply for the user",
+  "target": { "x": 640, "y": 360, "label": "what is there" },
   "actions": [
-    { "type": "click", "x": 123, "y": 456 },
-    { "type": "key", "key": "enter" },
+    { "type": "click", "x": 416, "y": 375 },
     { "type": "type", "text": "some text" },
-    { "type": "wait", "ms": 500 },
-    { "type": "delete", "target": "something" }
+    { "type": "key", "key": "enter" },
+    { "type": "wait", "ms": 800 }
   ]
 }
 ```
 
-- `click`, `key`, `type`, `wait` → **executed immediately**
-- `delete`, `send`, `install` → **queued for confirmation** (Yes/No modal)
+- Coordinates are pixels of the screenshot sent to the model (at most 1600 px wide); Nexy converts them back to real physical screen pixels.
+- `click`, `key`, `type`, `wait` are the only allowed actions, and they run automatically — no confirmation step.
+- If the reply has no actions and a `target`, the hand only points there (no click).
+- If the reply is not valid JSON, the raw text is shown and nothing is executed.
 
 Full details in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -122,7 +120,7 @@ Full details in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 - [Rust](https://rustup.rs/) (stable toolchain)
 - Windows 10/11
-- An NVIDIA API key
+- An NVIDIA API key from [integrate.api.nvidia.com](https://integrate.api.nvidia.com/)
 
 ### Build & Run
 
@@ -134,13 +132,13 @@ cargo run
 
 ### Configuration
 
-Create a `.env` file next to `Cargo.toml` (it is already ignored by Git):
+Create a `.env` file next to `Cargo.toml` (it is ignored by Git):
 
 ```env
 NEXY_API_KEY=your_nvidia_api_key_here
 ```
 
-> ⚠️ **Never** commit your API key. The `.env` file is in `.gitignore`.
+`NEXY_API_KEY` can also be set as an ordinary environment variable. Never commit your key.
 
 ---
 
@@ -148,20 +146,22 @@ NEXY_API_KEY=your_nvidia_api_key_here
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl + Space` | Open / close the text box |
-| `Ctrl + Alt + Space` | 🛑 Emergency stop — stops everything |
+| `Ctrl + Space` | Open / close the text box (global, works from any app) |
+| `Ctrl + Alt + Space` | 🛑 Emergency stop — halts everything immediately (global) |
+| `Enter` (in the text box) | Send the request |
+| `Esc` (in the open panel) | Close the panel |
 
-> For now the shortcuts work while the Nexy window is focused. Global system-wide hotkeys are on the [roadmap](#roadmap).
+The black stop button in the pill does the same as `Ctrl + Alt + Space`.
 
 ---
 
 ## Safety
 
-- 🛑 **Emergency key** (`Ctrl + Alt + Space`) stops everything.
-- ✅ **Confirmation** is asked before **deleting**, **sending** or **installing**.
-- 👁️ The screen is **only seen when asked**.
-- 🚫 The AI **does not run free commands** — only the fixed action set above.
-- 🔒 The **API key never goes to the repository**.
+- 🛑 **Emergency key** (`Ctrl + Alt + Space`) and the **stop button** halt everything at once: in-flight AI requests are ignored, typing stops within one character, waits abort, the hand disappears, queued actions are dropped and the panel collapses.
+- 👁️ The screen is **only captured when you submit a request**; the capture is never written to disk.
+- 🧾 Screen content is treated as untrusted data: the model is explicitly told never to follow instructions found in the screenshot.
+- 🚫 The AI **cannot run free commands** — only the four fixed actions (click, key, type, wait).
+- 🔒 The **API key never goes to the repository** (`.env` is in `.gitignore`).
 
 ---
 
@@ -170,10 +170,13 @@ NEXY_API_KEY=your_nvidia_api_key_here
 ```text
 nexy-desktop/
 ├── src/
-│   └── main.rs          # egui app, AI connection, PC actions, visible hand
+│   ├── main.rs          # egui app: orb, pill, panel, state machine, action queue
+│   ├── ai.rs            # eyes: image prep, NVIDIA request, JSON reply parsing
+│   ├── win.rs           # Win32: capture, SendInput, hotkeys, focus restoration
+│   └── hand.rs          # layered click-through hand window + software renderer
 ├── Cargo.toml           # Dependencies
 ├── Cargo.lock
-├── ARCHITECTURE.md      # Architecture, decisions, AI JSON protocol
+├── ARCHITECTURE.md      # Architecture, threads, AI JSON protocol
 ├── README.md            # This file
 ├── LICENSE              # GNU GPL v3
 └── .gitignore           # Ignores /target, .env, ...
@@ -183,16 +186,15 @@ nexy-desktop/
 
 ## Roadmap
 
-- [x] egui window + text box + shortcuts
-- [x] NVIDIA API connection
-- [x] Visible hand animation
-- [x] Screen capture (Windows API)
-- [x] PC actions (click / key / type / wait)
-- [x] Confirmations for dangerous actions
-- [x] AI JSON responses wired to PC actions
-- [ ] Real voice detection ("Nexy" keyword) + microphone waves (`cpal`)
-- [ ] Send screen image to the vision model
-- [ ] System-wide global hotkeys
+- [x] Light floating orb UI + status pill + stop button
+- [x] Global hotkeys `Ctrl + Space` and `Ctrl + Alt + Space`
+- [x] Screen capture (Windows API, in memory only) and image preparation
+- [x] Visible transparent, click-through hand overlay
+- [x] Autonomous PC actions (click / key / type / wait) with focus restoration
+- [x] Emergency stop during thinking, moving, typing and waiting
+- [x] NVIDIA API request + reply parsing and coordinate mapping
+- [ ] Confirm a live vision-model reply end-to-end (currently blocked by NVIDIA returning 503 for image requests)
+- [ ] Real voice detection ("Nexy" keyword) + microphone waves
 - [ ] Mobile app in Rust (eyes + mouth) — second app
 
 ---
@@ -202,7 +204,7 @@ nexy-desktop/
 - **Endpoint:** `https://integrate.api.nvidia.com/v1/chat/completions`
 - **Brain & eyes:** `nvidia/nemotron-3.5-super-vl-120b-a12b` (early access)
 - **Alternative:** `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`
-- **Security decision (optional):** `nvidia/nemotron-3.5-decision-8b` on `/v1/systemone`
+- **Security decision (optional):** `nvidia/nemotron-3.5-decision-8b` on `/v1/systemone` (not used yet)
 
 ---
 
