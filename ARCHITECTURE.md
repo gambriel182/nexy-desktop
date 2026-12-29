@@ -47,6 +47,30 @@ Endpoint: `https://integrate.api.nvidia.com/v1/chat/completions`
 - AI does not run free commands on the PC.
 - Screen is only visible when asked.
 
+### AI response format (actions)
+
+The model is instructed to reply with a JSON object only:
+
+```json
+{
+  "message": "Short reply for the user",
+  "actions": [
+    { "type": "click", "x": 123, "y": 456 },
+    { "type": "key", "key": "enter" },
+    { "type": "type", "text": "some text" },
+    { "type": "wait", "ms": 500 },
+    { "type": "delete", "target": "something" },
+    { "type": "send", "target": "something" },
+    { "type": "install", "package": "something" }
+  ]
+}
+```
+
+- `click`, `key` (enter/esc/space/tab), `type`, `wait` are executed immediately.
+- `delete`, `send`, `install` are queued and require confirmation in the app
+  (confirmation modal with Yes/No) before anything happens.
+- If the reply is not valid JSON, it is shown to the user as plain text.
+
 ## 5. Library choices (to be confirmed/implemented)
 
 ### GUI — egui (Recommended)

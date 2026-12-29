@@ -31,6 +31,78 @@ struct NvidiaChoice {
     message: NvidiaMessage,
 }
 
+// ---------------------------------------------------------------------------
+// Structured AI response (the model replies with message + action list)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Debug, Clone)]
+struct AiResponse {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    actions: Vec<AiAction>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum AiAction {
+    Click { x: i32, y: i32 },
+    Key { key: String },
+    Type { text: String },
+    Wait { ms: u64 },
+    Delete { target: String },
+    Send { target: String },
+    Install { package: String },
+}
+
+impl AiAction {
+    fn is_dangerous(&self) -> bool {
+        matches!(
+            self,
+            AiAction::Delete { .. } | AiAction::Send { .. } | AiAction::Install { .. }
+        )
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            AiAction::Click { x, y } => format!("Click at ({}, {})", x, y),
+            AiAction::Key { key } => format!("Press key: {}", key),
+            AiAction::Type { text } => format!("Type: {}", text),
+            AiAction::Wait { ms } => format!("Wait {} ms", ms),
+            AiAction::Delete { target } => format!("Delete: {}", target),
+            AiAction::Send { target } => format!("Send: {}", target),
+            AiAction::Install { package } => format!("Install: {}", package),
+        }
+    }
+}
+
+/// Extract a JSON object from the model's raw text (may be wrapped in ```json ... ```).
+fn extract_json(raw: &str) -> String {
+    if let Some(start) = raw.find("```json") {
+        let rest = &raw[start + 7..];
+        if let Some(end) = rest.find("```") {
+            return rest[..end].trim().to_string();
+        }
+    }
+    if let Some(start) = raw.find("```") {
+        let rest = &raw[start + 3..];
+        if let Some(end) = rest.find("```") {
+            let body = rest[..end].trim();
+            if body.starts_with('{') {
+                return body.to_string();
+            }
+        }
+    }
+    if let Some(start) = raw.find('{') {
+        if let Some(end) = raw.rfind('}') {
+            if end > start {
+                return raw[start..=end].to_string();
+            }
+        }
+    }
+    raw.trim().to_string()
+}
+
 #[derive(Default, Clone, PartialEq, Debug)]
 enum AppState {
     #[default]
@@ -63,6 +135,8 @@ struct NexyApp {
     hand_target_y: f32,
     hand_moving: bool,
     confirmation_prompt: Option<String>,
+    pending_confirmation: Option<AiAction>,
+    pending_actions: Vec<AiAction>,
     screen_captured: Option<ScreenCapture>,
     show_voice_panel: bool,
 }
@@ -88,6 +162,8 @@ impl NexyApp {
             hand_target_y: 100.0,
             hand_moving: false,
             confirmation_prompt: None,
+            pending_confirmation: None,
+            pending_actions: Vec::new(),
             screen_captured: None,
             show_voice_panel: false,
         }
@@ -103,12 +179,26 @@ impl NexyApp {
             }
         };
 
+        let system_prompt = r#"You are Nexy, a PC assistant with eyes and hands. Reply in English.
+You do not run free commands on the PC. You only return a JSON object, with no extra text, in this exact format:
+{"message": "short reply for the user", "actions": [ ... ]}
+Available actions:
+- {"type": "click", "x": 123, "y": 456}
+- {"type": "key", "key": "enter"}  (allowed keys: enter, esc, space, tab)
+- {"type": "type", "text": "some text"}
+- {"type": "wait", "ms": 500}
+- {"type": "delete", "target": "something"}  (requires user confirmation)
+- {"type": "send", "target": "something"}  (requires user confirmation)
+- {"type": "install", "package": "something"}  (requires user confirmation)
+If no action is needed, use "actions": [].
+Never claim you did something you did not do. For delete, send or install, emit the action and the app will ask the user for confirmation."#;
+
         let request = NvidiaRequest {
             model: MODEL.to_string(),
             messages: vec![
                 NvidiaMessage {
                     role: "system".to_string(),
-                    content: "You are Nexy, a PC assistant. Reply in English. Do not run free commands on the PC. If the user asks to delete, send or install something, ask for confirmation first. Keep responses short and actionable.".to_string(),
+                    content: system_prompt.to_string(),
                 },
                 NvidiaMessage {
                     role: "user".to_string(),
@@ -130,7 +220,8 @@ impl NexyApp {
                 if resp.status().is_success() {
                     let parsed: NvidiaResponse = resp.json().unwrap_or_default();
                     if let Some(choice) = parsed.choices.first() {
-                        self.output_text = choice.message.content.clone();
+                        let content = choice.message.content.clone();
+                        self.handle_ai_response(&content);
                     }
                 } else {
                     self.output_text = format!("NVIDIA API error: {}", resp.status());
@@ -141,7 +232,97 @@ impl NexyApp {
             }
         }
 
-        self.state = AppState::Idle;
+        if self.state != AppState::Confirming && self.state != AppState::Acting {
+            self.state = AppState::Idle;
+        }
+    }
+
+    /// Parse the AI reply as JSON (message + actions) and execute the safe actions.
+    fn handle_ai_response(&mut self, raw: &str) {
+        let json = extract_json(raw);
+        match serde_json::from_str::<AiResponse>(&json) {
+            Ok(parsed) => {
+                self.output_text = if parsed.message.trim().is_empty() {
+                    "(no message)".to_string()
+                } else {
+                    parsed.message.clone()
+                };
+
+                let mut danger: Vec<AiAction> = Vec::new();
+                for action in parsed.actions {
+                    if action.is_dangerous() {
+                        danger.push(action);
+                    } else {
+                        self.execute_action(&action);
+                    }
+                }
+
+                if !danger.is_empty() {
+                    self.pending_actions = danger;
+                    self.ask_next_pending();
+                }
+            }
+            Err(_) => {
+                // Model did not return JSON: keep the plain text reply.
+                self.output_text = raw.to_string();
+            }
+        }
+    }
+
+    /// Execute one non-dangerous action on the PC.
+    fn execute_action(&mut self, action: &AiAction) {
+        match action {
+            AiAction::Click { x, y } => {
+                unsafe {
+                    click_mouse(*x, *y);
+                }
+                self.output_text.push_str(&format!("\n{} (done)", action.describe()));
+                self.move_hand_towards(*x as f32, *y as f32);
+            }
+            AiAction::Key { key } => {
+                let name = key.to_lowercase();
+                unsafe {
+                    match name.as_str() {
+                        "enter" => press_key(0x0D),
+                        "esc" | "escape" => press_key(0x1B),
+                        "space" => press_key(0x20),
+                        "tab" => press_key(0x09),
+                        _ => {
+                            self.output_text.push_str(&format!("\nUnknown key: {}", key));
+                            return;
+                        }
+                    }
+                }
+                self.output_text.push_str(&format!("\n{} (done)", action.describe()));
+            }
+            AiAction::Type { text } => {
+                unsafe {
+                    type_string(text);
+                }
+                self.output_text.push_str(&format!("\n{} (done)", action.describe()));
+            }
+            AiAction::Wait { ms } => {
+                std::thread::sleep(std::time::Duration::from_millis((*ms).min(5000)));
+                self.output_text.push_str(&format!("\n{} (done)", action.describe()));
+            }
+            AiAction::Delete { .. } | AiAction::Send { .. } | AiAction::Install { .. } => {
+                // Dangerous actions are queued for confirmation, not executed here.
+                self.pending_actions.push(action.clone());
+            }
+        }
+    }
+
+    /// Show the confirmation modal for the next dangerous action in the queue.
+    fn ask_next_pending(&mut self) {
+        if let Some(action) = self.pending_actions.first().cloned() {
+            self.confirmation_prompt = Some(format!("{}?", action.describe()));
+            self.pending_confirmation = Some(action);
+            self.state = AppState::Confirming;
+        } else {
+            self.pending_confirmation = None;
+            self.confirmation_prompt = None;
+            self.state = AppState::Idle;
+        }
     }
 
     fn capture_screen(&mut self) {
@@ -230,22 +411,42 @@ impl NexyApp {
     }
 
     fn request_confirmation(&mut self, prompt: String) {
+        // Manual confirmation button (from the UI, not from the AI).
         self.confirmation_prompt = Some(prompt);
+        self.pending_confirmation = None;
         self.state = AppState::Confirming;
     }
 
     fn confirm_action(&mut self, accepted: bool) {
         if let Some(prompt) = self.confirmation_prompt.take() {
-            if accepted {
-                self.output_text = format!("Confirmed: {}", prompt);
-                self.state = AppState::Acting;
-                self.move_hand_towards(400.0, 300.0);
+            if let Some(action) = self.pending_confirmation.take() {
+                // Consume the head of the queue.
+                if !self.pending_actions.is_empty() {
+                    self.pending_actions.remove(0);
+                }
+                if accepted {
+                    self.output_text = format!("Confirmed: {}", action.describe());
+                    if let AiAction::Click { x, y } = action {
+                        unsafe {
+                            click_mouse(x, y);
+                        }
+                    }
+                } else {
+                    self.output_text = format!("Cancelled: {}", action.describe());
+                }
+                // Continue with the next dangerous action, if any.
+                self.ask_next_pending();
             } else {
-                self.output_text = format!("Cancelled: {}", prompt);
+                // Manual confirmation flow.
+                if accepted {
+                    self.output_text = format!("Confirmed: {}", prompt);
+                    self.state = AppState::Acting;
+                    self.move_hand_towards(400.0, 300.0);
+                } else {
+                    self.output_text = format!("Cancelled: {}", prompt);
+                    self.state = AppState::Idle;
+                }
             }
-        }
-        if self.state != AppState::Acting {
-            self.state = AppState::Idle;
         }
     }
 }
